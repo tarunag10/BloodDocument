@@ -1,0 +1,29 @@
+namespace blooddocument
+
+fn document(id: str, text: str) -> Document {
+    Document { id: id.clone(), text: text.clone() }
+}
+test "duplicates are exact and unordered pairs only" {
+    let result = analyze(Input { documents: [document("a", "alpha"), document("b", "alpha"), document("c", "Alpha")], query: "alpha" })
+    assert result.duplicates.len() == 1
+    assert result.hits.len() == 2
+    assert result.duplicates[0].first == "a"
+}
+test "source line numbering and unicode bytes" {
+    let result = analyze(Input { documents: [document("a", "one
+£ two")], query: "£" })
+    assert result.hits[0].line == 2
+    assert result.inventory[0].bytes == 10
+}
+test "empty query matches nothing" {
+    let result = analyze(Input { documents: [document("a", "one")], query: "" })
+    assert result.hits.len() == 0
+}
+test "empty and duplicate identifiers" {
+    let result = analyze(Input { documents: [document("", ""), document("", "x")], query: "" })
+    assert result.diagnostics.len() == 4
+}
+test "empty collection" {
+    let result = analyze(Input { documents: [], query: "one" })
+    assert result.inventory.is_empty()
+}

@@ -1,0 +1,1 @@
+{"schema_version":1,"diagnostics":[],"inventory":[{"id":"draft","bytes":22,"lines":2},{"id":"copy","bytes":22,"lines":2},{"id":"revision","bytes":27,"lines":2}],"duplicates":[{"first":"draft","second":"copy"}],"hits":[{"id":"draft","line":2,"text":"Payment due."},{"id":"copy","line":2,"text":"Payment due."},{"id":"revision","line":2,"text":"Payment deferred."}]}

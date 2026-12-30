@@ -1,0 +1,49 @@
+namespace blooddocument
+
+@derive(std.Json)
+pub struct Diagnostic {
+    pub code: str
+    pub subject: str
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct Document {
+    pub id: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Input {
+    pub documents: Vec<Document>
+    pub query: str
+}
+
+@derive(std.Json)
+pub struct Inventory {
+    pub id: str
+    pub bytes: u64
+    pub lines: u64
+}
+
+@derive(std.Json)
+pub struct Duplicate {
+    pub first: str
+    pub second: str
+}
+
+@derive(std.Json)
+pub struct Hit {
+    pub id: str
+    pub line: u64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub schema_version: u64
+    pub diagnostics: Vec<Diagnostic>
+    pub inventory: Vec<Inventory>
+    pub duplicates: Vec<Duplicate>
+    pub hits: Vec<Hit>
+}

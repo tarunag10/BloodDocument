@@ -1,0 +1,40 @@
+namespace blooddocument
+
+pub fn analyze(input: Input) -> Report {
+    let diagnostics: Vec<Diagnostic> = []
+    let inventory: Vec<Inventory> = []
+    let duplicates: Vec<Duplicate> = []
+    let hits: Vec<Hit> = []
+    if input.documents.len() > 256 {
+        diagnostics.push(Diagnostic { code: "input_limit", subject: "input", detail: "At most 256 records per collection are supported" })
+        return Report { schema_version: 1, diagnostics, inventory, duplicates, hits }
+    }
+    for i in 0..input.documents.len() {
+        let doc = input.documents[i]
+        let lines = doc.text.lines()
+        inventory.push(Inventory { id: doc.id.clone(), bytes: doc.text.len(), lines: lines.len() })
+        if doc.id.trim().is_empty() {
+            diagnostics.push(Diagnostic { code: "empty_id", subject: doc.id.clone(), detail: "Identifier is required" })
+        }
+        if doc.text.trim().is_empty() {
+            diagnostics.push(Diagnostic { code: "empty_document", subject: doc.id.clone(), detail: "No non-whitespace text" })
+        }
+        for j in 0..i {
+            let prior = input.documents[j]
+            if prior.id == doc.id {
+                diagnostics.push(Diagnostic { code: "duplicate_id", subject: doc.id.clone(), detail: "Identifier is not unique" })
+            }
+            if prior.text == doc.text {
+                duplicates.push(Duplicate { first: prior.id.clone(), second: doc.id.clone() })
+            }
+        }
+        if !input.query.is_empty() {
+            for n in 0..lines.len() {
+                if lines[n].contains(input.query) {
+                    hits.push(Hit { id: doc.id.clone(), line: n + 1, text: lines[n].clone() })
+                }
+            }
+        }
+    }
+    Report { schema_version: 1, diagnostics, inventory, duplicates, hits }
+}
