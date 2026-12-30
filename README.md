@@ -10,6 +10,33 @@ An independent experimental CodeCounsel engineering tool written in [Blood](http
 - Literal case-sensitive search with one-based line locations
 - Empty/duplicate identifier and empty-document diagnostics
 
+## Implemented in v0.2.0
+
+Native TXT, conventional OOXML/DOCX main-body and bounded raw PDF extraction; line-position edits; template substitution; literal text redaction; signature candidates; PDF bundling.
+
+Every tool now provides local MCP stdio transport using upstream Blood MCP packages, with two available tools: `analyze` and `advanced`.
+
+Supply before/after text, redact literals, template and bindings. Use extract txt|docx|pdf FILE to emit extracted text JSON. Use redact INPUT.json to emit only verified literal-redaction output, and bundle PDF... > NEW.pdf to produce a new bundle. Never overwrite the source.
+
+```sh
+blood pkg fetch
+blood build -o blooddocument
+./blooddocument advanced examples/advanced.json
+./blooddocument mcp
+```
+
+MCP client configuration (set the path to your built binary):
+
+```json
+{"mcpServers": {"blooddocument": {"command": "/absolute/path/blooddocument", "args": ["mcp"]}}}
+```
+
+Both MCP tools accept one `payload` field containing a JSON-encoded domain input. The resulting text is JSON. See `examples/input.json` and `examples/advanced.json`; use the matching golden reports to verify output.
+
+**Scope:** DOCX extraction does not cover headers, footnotes or arbitrary namespace prefixes and refuses tracked changes; PDF extraction is font/filter-limited and not OCR. PDF bundling is not an assurance of signatures, metadata removal or attachment safety. Literal removal is NOT PDF/DOCX redaction or protection against remaining sensitive variants. Advanced operations output includes original text by design.
+
+The same binary supports the original v0.1.0 `analyze` input and output unchanged.
+
 ## Quick start
 
 Install Blood 0.0.26 and Clang 16+ using the official upstream instructions. The manifest pins the compiler. Then:
@@ -32,7 +59,7 @@ The command reads a caller-supplied UTF-8 JSON file (maximum 1 MiB; regular file
 
 ## Limitations
 
-This is an early preview, not a production legal decision system. Inputs are explicitly structured records; the tool does not infer legal meaning or extract content from proprietary binary formats. No performance improvement has been claimed or measured. The Blood compiler is pre-alpha; do not use its unaudited cryptography or TLS in production. Use synthetic or authorised local files; do not commit client material.
+This is an early preview, not a production legal decision system. Inputs are explicitly structured records or the documented limited extraction inputs; the tool does not infer legal meaning. No performance improvement has been claimed or measured. The Blood compiler is pre-alpha; do not use its unaudited cryptography or TLS in production. Use synthetic or authorised local files; do not commit client material.
 
 ## Roadmap
 - [ ] Format adapters for DOCX/PDF/HTML

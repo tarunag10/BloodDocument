@@ -1,0 +1,53 @@
+namespace blooddocument
+
+pub fn merge_pdf(inputs: Vec<Vec<u8>>) -> Vec<u8> fails { pdf.Error, IntakeError } {
+    if inputs.is_empty() || inputs.len() > 16 { fail IntakeError { message: "Supply 1 to 16 PDFs" } }
+    let writer = pdf.Writer.new(1048576)
+    let total: u64 = 0
+    let page_count: u64 = 0
+    for raw in inputs {
+        total += raw.len()
+        if total > 16777216 { fail IntakeError { message: "Aggregate PDF input exceeds 16 MiB" } }
+        let doc = pdf.parse_doc(raw)?
+        let pages = pdf.collect_pages_strict(raw, mut doc)?
+        page_count += pages.len()
+        if page_count > 256 { fail IntakeError { message: "Aggregate page limit" } }
+        let selected = pdf.parse_page_spec("1-${pages.len()}", pages.len())?
+        pdf.append_doc_pages(mut writer, raw, mut doc, pages.view_of(), selected.view_of())?
+    }
+    pdf.finish_pdf(mut writer)?
+    writer.out.into_vec()
+}
+
+@derive(std.Json)
+pub struct RedactionInput {
+    pub text: str
+    pub literals: Vec<str>
+}
+@derive(std.Json)
+pub struct RedactionReport {
+    pub verified_literal_removal: bool
+    pub text: str
+}
+pub fn redact(input: RedactionInput) -> RedactionReport {
+    let text = input.text.clone()
+    let ok = input.literals.len() <= 256 && !input.literals.is_empty()
+    if ok {
+        for target in input.literals {
+            let result = bounded_replace(text, target, "[REDACTED]")
+            if result is .Some(value) { text = value } else { ok = false; break }
+        }
+        for target in input.literals {
+            if text.contains(target) { ok = false }
+        }
+    }
+    RedactionReport { verified_literal_removal: ok, text: if ok { text.clone() } else { "" } }
+}
+test "standalone redaction excludes original text" {
+    let result = redact(RedactionInput { text: "Name: Alice", literals: ["Alice"] })
+    assert result.verified_literal_removal
+    assert !std.json.encode(result).contains("Alice")
+}
+test "redaction refuses empty pattern" {
+    assert !redact(RedactionInput { text: "Alice", literals: [""] }).verified_literal_removal
+}

@@ -1,6 +1,7 @@
 Package {
     name: "blooddocument"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "blooddocument.main"
     toolchain: "0.0.26"
+    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "pdf", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "mcp", source: .Blood }]
 }

@@ -15,3 +15,11 @@ The initial algorithms favour simple auditable comparisons. Pairwise scans and r
 - Structured version comparison and indexing
 - Template generation and bundle preparation
 - Verified redaction and signature candidate detection
+
+## v0.2 API
+
+- `advanced`: Native TXT, conventional OOXML/DOCX main-body and bounded raw PDF extraction; line-position edits; template substitution; literal text redaction; signature candidates; PDF bundling.
+- `mcp`: local stdio; no network server, no tool-side file access, no credentials.
+- `package.lock`: release-pinned Blood library sources.
+
+DOCX extraction does not cover headers, footnotes or arbitrary namespace prefixes and refuses tracked changes; PDF extraction is font/filter-limited and not OCR. PDF bundling is not an assurance of signatures, metadata removal or attachment safety. Literal removal is NOT PDF/DOCX redaction or protection against remaining sensitive variants. Advanced operations output includes original text by design.

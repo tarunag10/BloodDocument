@@ -1,0 +1,123 @@
+namespace blooddocument
+
+@derive(std.Json)
+pub struct Extraction {
+    pub format: str
+    pub text: str
+    pub warnings: Vec<str>
+}
+pub struct IntakeError { pub message: str }
+
+pub fn word_xml(raw: [u8]) -> str fails { xml.Error, IntakeError } {
+    let scanner = xml.Scanner.new()
+    scanner.try_push(raw)?
+    scanner.finish()
+    let stack: Vec<str> = []
+    let out = ""
+    let roots: u64 = 0
+    loop {
+        match scanner.next()? {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .Declaration => fail IntakeError { message: "Declarations are not accepted" }
+                    .StartTag => {
+                        let tag = std.text.from_utf8_slice(token.qualified(buf)) ?? ""
+                        if stack.is_empty() {
+                            roots += 1
+                            if tag != "w:document" { fail IntakeError { message: "Unsupported OOXML document root" } }
+                            let binding = token.attr_qualified(buf, "xmlns:w")
+                            if binding is .Some(attr) {
+                                if attr.value(buf) != "http://schemas.openxmlformats.org/wordprocessingml/2006/main" { fail IntakeError { message: "Unsupported Word namespace" } }
+                            } else { fail IntakeError { message: "Missing Word namespace" } }
+                        }
+                        if !stack.is_empty() && token.attr_qualified(buf, "xmlns:w").is_some() { fail IntakeError { message: "Word namespace override unsupported" } }
+                        if tag == "w:del" || tag == "w:ins" || tag == "w:moveFrom" || tag == "w:moveTo" || tag == "w:altChunk" {
+                            fail IntakeError { message: "Tracked changes or alternate content require independent review" }
+                        }
+                        if stack.len() >= 128 { fail IntakeError { message: "XML nesting limit" } }
+                        stack.push(tag)
+                    }
+                    .EmptyTag => {
+                        if stack.is_empty() { fail IntakeError { message: "Unexpected empty root" } }
+                        let tag = std.text.from_utf8_slice(token.qualified(buf)) ?? ""
+                        if tag == "w:tab" { out.push("\t") }
+                        if tag == "w:br" { out.push("\n") }
+                        if tag == "w:altChunk" || tag == "w:del" || tag == "w:ins" || tag == "w:moveFrom" || tag == "w:moveTo" { fail IntakeError { message: "Alternate content unsupported" } }
+                    }
+                    .Text => {
+                        if !stack.is_empty() && stack[stack.len() - 1] == "w:t" {
+                            out.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .EndTag => {
+                        let tag = std.text.from_utf8_slice(token.qualified(buf)) ?? ""
+                        if stack.is_empty() || stack[stack.len() - 1] != tag {
+                            fail IntakeError { message: "Mismatched XML tag" }
+                        }
+                        let _ = stack.pop() ?? ""
+                        if tag == "w:p" { out.push("\n") }
+                    }
+                    _ => ()
+                }
+                if out.len() > 1048576 { fail IntakeError { message: "Extracted text limit" } }
+            }
+            .Eof => break
+            .NeedMore => fail IntakeError { message: "Incomplete XML" }
+        }
+    }
+    if roots != 1 || !stack.is_empty() { fail IntakeError { message: "Incomplete OOXML document" } }
+    out
+}
+
+pub fn extract(raw: [u8], format: str) -> Extraction fails { IntakeError, zip.Error, xml.Error, pdf.Error, std.Malformed } {
+    if raw.len() > 16777216 { fail IntakeError { message: "Input exceeds 16 MiB" } }
+    if format == "txt" {
+        if raw.len() > 1048576 { fail IntakeError { message: "Text exceeds 1 MiB" } }
+        return Extraction { format: "txt", text: std.text.from_utf8_slice(raw)?, warnings: [] }
+    }
+    if format == "docx" {
+        let opts = zip.Options.default()
+        opts.max_archive_bytes = 16777216
+        opts.max_entries = 2048
+        opts.max_entry_bytes = 4194304
+        opts.max_inflated_bytes = 33554432
+        opts.max_inflate_bytes = 4194304
+        let archive = zip.Archive.from_bytes_with(raw, opts)?
+        let main = archive.bytes("word/document.xml", opts)?
+        return Extraction { format: "docx", text: word_xml(main)?, warnings: ["Main document body only; headers, footnotes, images and formatting are not represented."] }
+    }
+    if format == "pdf" {
+        let doc = pdf.parse_doc(raw)?
+        let pages = pdf.collect_pages_strict(raw, mut doc)?
+        if pages.len() > 256 { fail IntakeError { message: "PDF page limit" } }
+        let output = std.bytes.Bytes.new()
+        pdf.extract_all_text_with_limits(raw, mut doc, pages.view_of(), mut output, 16777216, 1048576)?
+        let text = output.to_str()?
+        if text.trim().is_empty() { fail IntakeError { message: "No extractable text; OCR or manual review required" } }
+        return Extraction { format: "pdf", text, warnings: ["Raw PDF text only; reading order, fonts, graphics, signatures and scanned pages are not verified."] }
+    }
+    fail IntakeError { message: "Only txt, docx and pdf are supported" }
+}
+
+test "extract XML paragraphs and entities" {
+    assert word_xml("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>A &amp; B</w:t></w:r></w:p></w:body></w:document>")? == "A & B\n"
+}
+test "reject unbalanced XML" {
+    let result: Option<str> = try word_xml("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p></w:document>")
+    assert result.is_none()
+}
+test "reject tracked changes" {
+    let result: Option<str> = try word_xml("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:del></w:del></w:document>")
+    assert result.is_none()
+}
+test "DOCX ZIP round trip" {
+    let a = zip.Archive.new()
+    a.put("word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p><w:t>Contract</w:t></w:p></w:document>", .Deflated)?
+    let raw = zip.Archive.to_bytes(a)
+    assert extract(raw, "docx")?.text == "Contract\n"
+}
+test "unsupported input format" {
+    let result: Option<Extraction> = try extract("hello", "doc")
+    assert result.is_none()
+}

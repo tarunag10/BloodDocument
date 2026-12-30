@@ -1,0 +1,126 @@
+namespace blooddocument
+
+@derive(std.Json)
+pub struct Edit {
+    pub line: u64
+    pub before: str
+    pub after: str
+    pub kind: str
+}
+@derive(std.Json)
+pub struct Binding {
+    pub key: str
+    pub value: str
+}
+@derive(std.Json)
+pub struct OperationsInput {
+    pub before: str
+    pub after: str
+    pub redact: Vec<str>
+    pub template: str
+    pub bindings: Vec<Binding>
+}
+@derive(std.Json)
+pub struct OperationsReport {
+    pub schema_version: u64
+    pub edits: Vec<Edit>
+    pub redacted_text: str
+    pub redaction_verified: bool
+    pub rendered: str
+    pub unresolved: bool
+    pub signature_candidates: Vec<u64>
+}
+
+// Reject expansions before allocating. Match offsets are byte-safe because the needle is UTF-8.
+pub fn bounded_replace(text: str, target: str, replacement: str) -> Option<str> {
+    if target.is_empty() || text.len() > 1048576 { return .None }
+    let pos: u64 = 0
+    let projected = text.len()
+    loop {
+        let at = text.find_from(target, pos) ?? text.len()
+        if at == text.len() { break }
+        projected -= target.len()
+        if replacement.len() > 1048576 - projected { return .None }
+        projected += replacement.len()
+        pos = at + target.len()
+        if pos >= text.len() { break }
+    }
+    .Some(text.replace(target, replacement))
+}
+
+pub fn operations(input: OperationsInput) -> OperationsReport {
+    let edits: Vec<Edit> = []
+    let before = input.before.lines()
+    let after = input.after.lines()
+    for n in 0..std.num.max(before.len(), after.len()) {
+        let a = if n < before.len() { before[n].clone() } else { "" }
+        let b = if n < after.len() { after[n].clone() } else { "" }
+        if n >= before.len() || n >= after.len() || a != b {
+            let kind = if n >= before.len() { "added" } else if n >= after.len() { "removed" } else { "changed" }
+            edits.push(Edit { line: n + 1, before: a, after: b, kind })
+        }
+    }
+    let redacted_text = input.after.clone()
+    let redaction_verified = true
+    for target in input.redact {
+        if target.is_empty() { redaction_verified = false }
+        else {
+            let maybe = bounded_replace(redacted_text, target, "[REDACTED]")
+            if maybe is .Some(value) { redacted_text = value } else { redaction_verified = false }
+        }
+    }
+    for target in input.redact {
+        if target.is_empty() || redacted_text.contains(target) { redaction_verified = false }
+    }
+    if !redaction_verified { redacted_text = "" }
+    let rendered = input.template.clone()
+    let unresolved = false
+    for binding in input.bindings {
+        let count: u64 = 0
+        for other in input.bindings {
+            if binding.key == other.key { count += 1 }
+        }
+        if count != 1 || binding.key.trim().is_empty() || binding.key.contains("{{") || binding.key.contains("}}") || binding.value.contains("{{") || binding.value.contains("}}") {
+            unresolved = true
+        } else {
+            let marker = "{{${binding.key}}}"
+            let maybe = bounded_replace(rendered, marker, binding.value)
+            if maybe is .Some(value) { rendered = value } else { unresolved = true }
+        }
+    }
+    if rendered.contains("{{") || rendered.contains("}}") { unresolved = true }
+    let signature_candidates: Vec<u64> = []
+    for n in 0..after.len() {
+        let line = std.text.ascii_lower_str(after[n])
+        if line.contains("signed by") || line.contains("signature:") || line.contains("executed by") {
+            signature_candidates.push(n + 1)
+        }
+    }
+    OperationsReport { schema_version: 1, edits, redacted_text, redaction_verified, rendered, unresolved, signature_candidates }
+}
+pub fn run_advanced(text: str) -> str fails { std.json.Bad } {
+    let input = std.json.decode<OperationsInput>(text)?
+    if input.redact.len() > 256 || input.bindings.len() > 256 || input.before.lines().len() > 8192 || input.after.lines().len() > 8192 {
+        return r#"{"schema_version":1,"error":"input_limit"}"#
+    }
+    std.json.encode(operations(input))
+}
+test "changes, rendering, literal removal and signature candidate" {
+    let r = operations(OperationsInput { before: "old", after: "Signed by Alice", redact: ["Alice"], template: "Hello {{name}}", bindings: [Binding { key: "name", value: "Bob" }] })
+    assert r.edits.len() == 1
+    assert r.redacted_text == "Signed by [REDACTED]"
+    assert r.redaction_verified
+    assert r.rendered == "Hello Bob"
+    assert !r.unresolved
+    assert r.signature_candidates[0] == 1
+}
+test "ambiguous template key stays unresolved" {
+    let r = operations(OperationsInput { before: "", after: "", redact: [], template: "{{a}}", bindings: [Binding { key: "a", value: "x" }, Binding { key: "a", value: "y" }] })
+    assert r.unresolved
+    assert r.rendered == "{{a}}"
+}
+test "redaction failure withholds output" {
+    let r = operations(OperationsInput { before: "", after: "secret", redact: [""], template: "", bindings: [] })
+    assert !r.redaction_verified
+    assert r.redacted_text.is_empty()
+}
