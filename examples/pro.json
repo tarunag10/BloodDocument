@@ -1,0 +1,19 @@
+{
+  "paragraphs": [
+    {
+      "id": "1",
+      "text": "Agreed price 100"
+    },
+    {
+      "id": "2",
+      "text": "Other conditions"
+    }
+  ],
+  "edits": [
+    {
+      "id": "1",
+      "expected": "Agreed price 100",
+      "replacement": "Agreed price 125"
+    }
+  ]
+}

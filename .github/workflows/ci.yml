@@ -30,3 +30,17 @@ jobs:
       - run: python3 scripts/document_smoke.py ./blooddocument
       - run: python3 scripts/sdk_smoke.py ./blooddocument
       - run: node scripts/sdk_smoke.mjs ./blooddocument
+      - run: ./blooddocument pro examples/pro.json > pro-actual.json && diff -u examples/pro-expected.json pro-actual.json
+      - run: python3 scripts/ui_smoke.py ./blooddocument
+      - name: Install WASM linker
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - name: Verify WASI report parity
+        if: runner.os == 'Linux'
+        run: blood build blooddocument.wasm.main --target wasm32-wasip1 -o blooddocument.wasm && node --no-warnings scripts/wasi_run.mjs blooddocument.wasm < examples/pro.json > wasm-actual.json && diff -u examples/pro-expected.json wasm-actual.json
+      - name: Install optional workflow dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y tesseract-ocr tesseract-ocr-eng && python3 -m venv .venv && .venv/bin/pip install -r requirements-workflows.txt
+      - name: Verify document workflows
+        if: runner.os == 'Linux'
+        run: .venv/bin/python scripts/workflow_smoke.py ./blooddocument

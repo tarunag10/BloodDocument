@@ -4,6 +4,30 @@ Local, deterministic text document engineering.
 
 An independent experimental CodeCounsel engineering tool written in [Blood](https://github.com/anomalyco/blood). No LLM, external API, database or network connection is required for analysis.
 
+
+## v0.3.0 workflow
+
+Atomic exact paragraph edit plan, plus optional local document workflow adapter: single direct-text-run OOXML edits preserving untouched ZIP parts and run properties; PDF raster OCR with Tesseract; explicit display-coordinate region redaction by rendering, blacking out pixels and rebuilding a fresh image-only PDF. Install optional dependencies with `python -m pip install -r requirements-workflows.txt` and Tesseract with English data. PyMuPDF has AGPL/commercial licensing; review before distribution. `python scripts/document_workflow.py --help`.
+
+```sh
+blood build -o blooddocument
+./blooddocument pro examples/pro.json
+python3 scripts/local_ui.py ./blooddocument
+```
+
+The browser UI binds only to 127.0.0.1, defaults to port 8765, and keeps the exact JSON text including 64-bit integers. It is intentionally a local review interface, not a hosted multi-tenant service. The native MCP server also exposes `pro`; existing `analyze` and `advanced` remain compatible.
+
+### WebAssembly (WASI)
+
+```sh
+blood build blooddocument.wasm.main --target wasm32-wasip1 -o blooddocument.wasm
+node --no-warnings scripts/wasi_run.mjs blooddocument.wasm < examples/pro.json
+```
+
+The stdio-only WASI entry executes the same pure `pro` logic; external file and network adapters remain native/local. Requires a matching wasm-ld and Node.js with WASI support. It is not a browser-native WebAssembly UI.
+
+**Limits:** Complex, multi-run or tracked-change edits are rejected. OCR is unverified, English-only. Region selection is manual and must cover every occurrence; redaction rasterizes all pages, removing searchable text and accessibility structure. No guarantee of automatic sensitive-information discovery. Do not use on signed originals.
+
 ## Implemented in v0.1.0
 - Text inventory (UTF-8 byte counts and logical lines)
 - Exact duplicate detection
@@ -14,7 +38,7 @@ An independent experimental CodeCounsel engineering tool written in [Blood](http
 
 Native TXT, conventional OOXML/DOCX main-body and bounded raw PDF extraction; line-position edits; template substitution; literal text redaction; signature candidates; PDF bundling.
 
-Every tool now provides local MCP stdio transport using upstream Blood MCP packages, with two available tools: `analyze` and `advanced`.
+The local MCP stdio transport uses upstream Blood MCP packages. The original workflows are `analyze` and `advanced`; v0.3 adds `pro`.
 
 Supply before/after text, redact literals, template and bindings. Use extract txt|docx|pdf FILE to emit extracted text JSON. Use redact INPUT.json to emit only verified literal-redaction output, and bundle PDF... > NEW.pdf to produce a new bundle. Never overwrite the source.
 
@@ -31,7 +55,7 @@ MCP client configuration (set the path to your built binary):
 {"mcpServers": {"blooddocument": {"command": "/absolute/path/blooddocument", "args": ["mcp"]}}}
 ```
 
-Both MCP tools accept one `payload` field containing a JSON-encoded domain input. The resulting text is JSON. See `examples/input.json` and `examples/advanced.json`; use the matching golden reports to verify output.
+MCP tools accept one `payload` field containing a JSON-encoded domain input. The resulting text is JSON. See `examples/input.json` and `examples/advanced.json`; use the matching golden reports to verify output.
 
 **Scope:** DOCX extraction does not cover headers, footnotes or arbitrary namespace prefixes and refuses tracked changes; PDF extraction is font/filter-limited and not OCR. PDF bundling is not an assurance of signatures, metadata removal or attachment safety. Literal removal is NOT PDF/DOCX redaction or protection against remaining sensitive variants. Advanced operations output includes original text by design.
 
