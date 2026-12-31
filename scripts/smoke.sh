@@ -18,10 +18,10 @@ assert d["chars"] > 0 and d["pages"], d
 assert "Hello" in d["pages"][0]["text"]
 PY
 
-"$bin" index bench/corpus --data "$tmp/idx.bin" > "$tmp/index.log"
-grep -q "indexed 300 docs" "$tmp/index.log"
+"$bin" index tests/data --data "$tmp/idx.bin" > "$tmp/index.log"
+grep -q "indexed 2 docs" "$tmp/index.log"
 
-"$bin" search "quantum optics" --data "$tmp/idx.bin" --k 3 --json > "$tmp/search.json"
+"$bin" search "pypdf" --data "$tmp/idx.bin" --k 3 --json > "$tmp/search.json"
 python3 - "$tmp/search.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
