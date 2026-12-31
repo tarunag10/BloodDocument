@@ -270,3 +270,7 @@ Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet â€
 - [BloodVector](https://github.com/tarunag10/BloodVector)
 
 </details>
+
+## License
+
+MIT â€” see [LICENSE](LICENSE).
