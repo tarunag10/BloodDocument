@@ -231,6 +231,10 @@ Methodology and honest notes:
 5. Server hardening: auth, rate limiting, multipart uploads, streaming extract for large PDFs.
 6. Optional WASM build of the pure engine for browser-side search.
 
+## BloodWorks
+
+Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet (hub README, catalog and the generated per-repo verification ledger: [docs/FLEET_VERIFICATION.md](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md)).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
