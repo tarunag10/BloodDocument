@@ -1,0 +1,30 @@
+namespace blooddocument
+
+/// Fixture PDFs under tests/data were generated with pypdf 7.4.2 (see tests/gen_fixtures.py).
+/// These tests exercise real-world xref layout, FlateDecode content and WinAnsi simple fonts.
+test "extracts pypdf-generated fixture PDFs" {
+    provide { std.sys.SystemFs } {
+        let pdf: Vec<u8> = try {
+            std.sys.Fs.read("tests/data/simple.pdf")?
+        } catch {
+            _ => Vec.new<u8>()
+        }
+        assert pdf.len() > 100u64
+        let got: Vec<PageText> = try { extract_pages(pdf.view_of())? } catch { _ => Vec.new<PageText>() }
+        assert got.len() == 1
+        assert got[0].text.contains("Hello from a real pypdf document")
+        assert got[0].text.contains("Second line with search terms")
+
+        let pdf2: Vec<u8> = try {
+            std.sys.Fs.read("tests/data/two_pages.pdf")?
+        } catch {
+            _ => Vec.new<u8>()
+        }
+        assert pdf2.len() > 100u64
+        let got2: Vec<PageText> = try { extract_pages(pdf2.view_of())? } catch { _ => Vec.new<PageText>() }
+        assert got2.len() == 2
+        assert got2[0].text.contains("First page of the fixture")
+        assert got2[1].text.contains("Second page mentions inverted index")
+        assert !got2[0].text.contains("Second page")
+    }
+}

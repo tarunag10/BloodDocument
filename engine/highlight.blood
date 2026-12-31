@@ -1,0 +1,143 @@
+namespace blooddocument
+
+/// Escapes `& < > "` so extracted text is safe inside an HTML snippet.
+pub fn escape_html(text: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(text.len() + 8)
+    push_escaped(mut b, text)
+    b.finish()
+}
+
+pub fn push_escaped(mut b: std.text.Builder, text: str) {
+    for i in 0..text.len() {
+        let c: u8 = std.text.byte(text, i)
+        if c == 38u8 {
+            b.push_str("&amp;")
+        } else if c == 60u8 {
+            b.push_str("&lt;")
+        } else if c == 62u8 {
+            b.push_str("&gt;")
+        } else if c == 34u8 {
+            b.push_str("&quot;")
+        } else if c >= 32u8 || c >= 128u8 {
+            b.push_byte(c)
+        } else {
+            b.push_str(" ")
+        }
+    }
+}
+
+pub fn token_matches(cl: Clause, tok: str) -> bool {
+    if cl.prefix {
+        return tok.starts_with(cl.text)
+    }
+    if cl.phrase {
+        for t in tokenize(cl.text) {
+            if t.text == tok { return true }
+        }
+        return false
+    }
+    tok == cl.text
+}
+
+pub fn render_slice(mut b: std.text.Builder, text: str, start: u64, end: u64) {
+    let i: u64 = start
+    while i < end && i < text.len() {
+        let c: u8 = std.text.byte(text, i)
+        if c == 38u8 {
+            b.push_str("&amp;")
+        } else if c == 60u8 {
+            b.push_str("&lt;")
+        } else if c == 62u8 {
+            b.push_str("&gt;")
+        } else if c == 34u8 {
+            b.push_str("&quot;")
+        } else if c >= 32u8 {
+            b.push_byte(c)
+        } else {
+            b.push_str(" ")
+        }
+        i += 1
+    }
+}
+
+/// Builds an HTML snippet of at most about `width` bytes around the densest window of query
+/// matches, with matched tokens wrapped in `<mark>`. Everything else is HTML-escaped.
+pub fn make_snippet(text: str, terms: Vec<Clause>, width: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(width + 64)
+    let toks: Vec<Token> = tokenize(text)
+    let n: u64 = toks.len()
+    if n == 0 {
+        b.push_str("")
+        return b.finish()
+    }
+    let w: u64 = if width == 0 { 160 } else { width }
+    let matched: Vec<bool> = Vec.filled<bool>(n, false)
+    let any: bool = false
+    for i in 0..n {
+        for ci in 0..terms.len() {
+            if token_matches(terms[ci], toks[i].text) {
+                matched[i] = true
+                any = true
+                break
+            }
+        }
+    }
+    if !any {
+        let end: u64 = std.num.min<u64>(text.len(), w)
+        render_slice(mut b, text, 0, end)
+        if end < text.len() { b.push_str("...") }
+        return b.finish()
+    }
+    // Sliding window over tokens by byte span.
+    let best_lo: u64 = 0
+    let best_hi: u64 = 0
+    let best_cnt: u64 = 0
+    let lo: u64 = 0
+    let cnt: u64 = 0
+    for hi in 0..n {
+        if matched[hi] { cnt += 1 }
+        while toks[hi].end - toks[lo].start > w {
+            if matched[lo] { cnt -= 1 }
+            lo += 1
+        }
+        if cnt > best_cnt {
+            best_cnt = cnt
+            best_lo = lo
+            best_hi = hi
+        }
+    }
+    let start: u64 = toks[best_lo].start
+    let end: u64 = toks[best_hi].end
+    if start > 0 { b.push_str("...") }
+    let cur: u64 = start
+    for i in 0..n {
+        if toks[i].start < start || toks[i].end > end { continue }
+        if !matched[i] { continue }
+        render_slice(mut b, text, cur, toks[i].start)
+        b.push_str("<mark>")
+        render_slice(mut b, text, toks[i].start, toks[i].end)
+        b.push_str("</mark>")
+        cur = toks[i].end
+    }
+    render_slice(mut b, text, cur, end)
+    if end < text.len() { b.push_str("...") }
+    b.finish()
+}
+
+test "escape html and plain snippet without matches" {
+    assert escape_html("a < b & \"c\"") == "a &lt; b &amp; &quot;c&quot;"
+    let q: Query = parse_query("zebra")
+    let s: str = make_snippet("plain text body", q.terms, 100)
+    assert s == "plain text body"
+}
+
+test "snippet wraps matches in mark and truncates long text" {
+    let q: Query = parse_query("index")
+    let body: str = "filler words before the inverted index appears here followed by more filler"
+    let s: str = make_snippet(body, q.terms, 60)
+    assert s.contains("<mark>index</mark>")
+    let long: str = "start"
+    let q2: Query = parse_query("nomatch")
+    let s2: str = make_snippet(long, q2.terms, 3)
+    assert s2 == "sta..."
+}

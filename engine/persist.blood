@@ -1,0 +1,172 @@
+namespace blooddocument
+
+/// Compact binary index file: magic "BDIX", version 1, then the document table (all fields,
+/// title/body/source) and the sorted term dictionary with positional postings. Dead documents
+/// stay in the file so ids are stable across delete/add cycles.
+pub const INDEX_MAGIC: [u8; 4] = [66u8, 68u8, 73u8, 88u8]
+pub const INDEX_VERSION: u8 = 1
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn put_bytes(mut b: std.bytes.Bytes, xs: [u8]) {
+    b.push_u32_le(xs.len().to_u32())
+    b.push_bytes(xs)
+}
+
+priv fn read_u8(data: [u8], mut at: u64) -> Option<u8> {
+    if at >= data.len() { return .None }
+    let v: u8 = data[at]
+    at += 1
+    .Some(v)
+}
+
+priv fn read_u16(data: [u8], mut at: u64) -> Option<u16> {
+    if at + 2 > data.len() { return .None }
+    let v: u16 = data[at].to_u16() | (data[at + 1].to_u16() << 8)
+    at += 2
+    .Some(v)
+}
+
+priv fn read_u32(data: [u8], mut at: u64) -> Option<u32> {
+    if at + 4 > data.len() { return .None }
+    let v: u32 = data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+    at += 4
+    .Some(v)
+}
+
+priv fn read_u64(data: [u8], mut at: u64) -> Option<u64> {
+    if at + 8 > data.len() { return .None }
+    let v: u64 = 0
+    for k in 0..8 {
+        v |= data[at + k].to_u64() << (8 * k)
+    }
+    at += 8
+    .Some(v)
+}
+
+/// Reads a length-prefixed byte string; fails on an out-of-range length.
+priv fn read_str(data: [u8], mut at: u64) -> Option<str> {
+    let len: u32 = read_u32(data, mut at) ?? return .None
+    let n: u64 = len.to_u64()
+    if at + n > data.len() { return .None }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(n)
+    for k in 0..n { bytes.push(data[at + k]) }
+    at += n
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+pub fn Index.encode(ix: Index) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    b.push_bytes(INDEX_MAGIC)
+    b.push_byte(INDEX_VERSION)
+    b.push_u64_le(ix.alive_docs)
+    b.push_u64_le(ix.total_title)
+    b.push_u64_le(ix.total_body)
+    b.push_u32_le(ix.docs.len().to_u32())
+    for d in ix.docs {
+        b.push_u32_le(d.id)
+        b.push_byte(if d.alive { 1u8 } else { 0u8 })
+        b.push_u32_le(d.title_len)
+        b.push_u32_le(d.body_len)
+        put_str(mut b, d.title)
+        put_str(mut b, d.body)
+        put_str(mut b, d.source)
+    }
+    b.push_u32_le(ix.terms.len().to_u32())
+    for t in ix.terms {
+        put_str(mut b, t.text)
+        b.push_u32_le(t.postings.len().to_u32())
+        for p in t.postings {
+            b.push_u32_le(p.doc)
+            b.push_byte(p.field)
+            b.push_u16_le(p.pos)
+        }
+    }
+    b.into_vec()
+}
+
+/// Parses `Index.encode` output. Any truncated or out-of-range field returns `.None`.
+pub fn Index.decode(data: [u8]) -> Option<Index> {
+    if data.len() < 5 { return .None }
+    if data[0] != 66u8 || data[1] != 68u8 || data[2] != 73u8 || data[3] != 88u8 { return .None }
+    if data[4] != INDEX_VERSION { return .None }
+    let at: u64 = 5
+    let alive: u64 = read_u64(data, mut at) ?? return .None
+    let total_title: u64 = read_u64(data, mut at) ?? return .None
+    let total_body: u64 = read_u64(data, mut at) ?? return .None
+    let nd: u32 = read_u32(data, mut at) ?? return .None
+    let docs: Vec<Doc> = Vec.with_capacity<Doc>(nd.to_u64())
+    for _ in 0..nd {
+        let id: u32 = read_u32(data, mut at) ?? return .None
+        let live: u8 = read_u8(data, mut at) ?? return .None
+        let tl: u32 = read_u32(data, mut at) ?? return .None
+        let bl: u32 = read_u32(data, mut at) ?? return .None
+        let title: str = read_str(data, mut at) ?? return .None
+        let body: str = read_str(data, mut at) ?? return .None
+        let source: str = read_str(data, mut at) ?? return .None
+        docs.push(Doc { id, title, body, source, title_len: tl, body_len: bl, alive: live != 0u8 })
+    }
+    let nt: u32 = read_u32(data, mut at) ?? return .None
+    let terms: Vec<Term> = Vec.with_capacity<Term>(nt.to_u64())
+    for _ in 0..nt {
+        let text: str = read_str(data, mut at) ?? return .None
+        let np: u32 = read_u32(data, mut at) ?? return .None
+        let ps: Vec<Posting> = Vec.with_capacity<Posting>(np.to_u64())
+        for _ in 0..np {
+            let doc: u32 = read_u32(data, mut at) ?? return .None
+            let field: u8 = read_u8(data, mut at) ?? return .None
+            let pos: u16 = read_u16(data, mut at) ?? return .None
+            ps.push(Posting { doc, field, pos })
+        }
+        terms.push(Term { text, postings: ps })
+    }
+    .Some(Index { terms, docs, alive_docs: alive, total_title, total_body })
+}
+
+/// Total number of postings in the index.
+pub fn Index.posting_count(ix: Index) -> u64 {
+    let n: u64 = 0
+    for t in ix.terms { n += t.postings.len() }
+    n
+}
+
+test "binary index round trips through encode/decode" {
+    let ix: Index = Index.new()
+    let _a: u32 = ix.add_doc("Alpha title", "alpha beta gamma beta", "a.txt")
+    let _b: u32 = ix.add_doc("Beta title", "beta delta", "b.txt")
+    let _c: u32 = ix.add_doc("Gamma", "gamma epsilon", "c.txt")
+    let _ = ix.remove_doc(1u32)
+    let blob: Vec<u8> = ix.encode()
+    assert blob.len() > 32
+    let back: Index = Index.decode(blob.view_of()) ?? Index.new()
+    assert back.doc_count() == 2
+    assert back.total_docs() == 3
+    assert back.terms.len() == ix.terms.len()
+    assert back.posting_count() == ix.posting_count()
+    let r1: Vec<Scored> = back.rank("beta", 5)
+    let r2: Vec<Scored> = ix.rank("beta", 5)
+    assert r1.len() == r2.len()
+    assert r1.len() == 1
+    assert r1[0].doc == r2[0].doc
+    assert back.docs[0].body == "alpha beta gamma beta"
+    // truncated blob fails cleanly
+    let short: Index = Index.decode(blob.view_of()[0..20]) ?? Index.new()
+    assert short.doc_count() == 0
+    let bad: Vec<u8> = [66u8, 68u8, 73u8, 88u8, 9u8]
+    assert Index.decode(bad.view_of()) is .None
+}
+
+test "empty index round trips" {
+    let ix: Index = Index.new()
+    let blob: Vec<u8> = ix.encode()
+    let back: Index = Index.decode(blob.view_of()) ?? Index.new()
+    assert back.doc_count() == 0
+    assert back.terms.len() == 0
+    assert back.rank("anything", 3).len() == 0
+}

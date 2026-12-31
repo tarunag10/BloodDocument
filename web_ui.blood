@@ -1,0 +1,239 @@
+namespace blooddocument
+
+/// Inline dark search console for BloodDocument: search box with highlighted snippets, stats bar,
+/// an add-document form and a PDF upload/extract panel. No CDN, no build step; every value is
+/// rendered with textContent (or server-escaped snippet HTML) so document text cannot inject markup.
+pub const INDEX_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodDocument — PDF search</title>
+<style>
+  :root { --bg:#0b0d10; --panel:#14171c; --panel2:#1b1f26; --line:#2a303a; --text:#e8ecf2; --muted:#8b95a5; --accent:#e05252; --accent2:#ff7a59; --mark:#ffd166; --ok:#52c41a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: var(--accent2); }
+  header { position: sticky; top: 0; z-index: 5; background: rgba(11,13,16,.94); border-bottom: 1px solid var(--line); backdrop-filter: blur(6px); }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 18px; }
+  .head { display: flex; align-items: center; gap: 12px; padding: 14px 0; flex-wrap: wrap; }
+  .logo { font-weight: 700; letter-spacing: .2px; font-size: 18px; }
+  .logo span { color: var(--accent); }
+  .tag { color: var(--muted); font-size: 12px; }
+  .stats { margin-left: auto; display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .stats b { color: var(--text); font-variant-numeric: tabular-nums; }
+  main { padding: 22px 0 60px; display: grid; gap: 18px; }
+  .searchbar { display: flex; gap: 8px; }
+  input, textarea, button, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  input:focus, textarea:focus { outline: 2px solid rgba(224,82,82,.45); border-color: var(--accent); }
+  .searchbar input { flex: 1; font-size: 16px; padding: 13px 14px; }
+  button { background: var(--accent); border-color: var(--accent); cursor: pointer; font-weight: 600; white-space: nowrap; }
+  button:hover { background: var(--accent2); border-color: var(--accent2); }
+  button.ghost { background: var(--panel); border-color: var(--line); font-weight: 500; }
+  button.ghost:hover { border-color: var(--accent); }
+  button:disabled { opacity: .55; cursor: progress; }
+  .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 10px; align-items: center; min-height: 18px; }
+  .hits { display: grid; gap: 12px; }
+  .hit { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .hit:hover { border-color: #3b4554; }
+  .hit .top { display: flex; gap: 10px; align-items: baseline; }
+  .hit h3 { margin: 0; font-size: 16px; flex: 1; }
+  .score { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .src { color: var(--muted); font-size: 12px; margin-top: 2px; word-break: break-all; }
+  .snippet { margin-top: 8px; color: #cfd6e1; font-size: 14px; }
+  .snippet mark { background: rgba(255,209,102,.22); color: var(--mark); padding: 1px 3px; border-radius: 4px; }
+  .panels { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 760px) { .panels { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: grid; gap: 9px; align-content: start; }
+  .panel h2 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); font-weight: 600; }
+  .panel textarea { min-height: 96px; resize: vertical; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .status { font-size: 12.5px; color: var(--muted); min-height: 18px; white-space: pre-wrap; }
+  .status.err { color: #ff7b7b; }
+  .status.ok { color: var(--ok); }
+  pre.out { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 0; max-height: 220px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  .hidden { display: none; }
+  footer { color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); padding: 14px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap head">
+    <div class="logo">Blood<span>Document</span></div>
+    <div class="tag">PDF extraction + BM25 search, native Blood</div>
+    <div class="stats" id="stats">
+      <span>docs <b id="s-docs">–</b></span>
+      <span>terms <b id="s-terms">–</b></span>
+      <span>postings <b id="s-postings">–</b></span>
+      <span>index <b id="s-bytes">–</b></span>
+    </div>
+  </div>
+</header>
+<div class="wrap">
+<main>
+  <form class="searchbar" id="search-form">
+    <input id="q" placeholder='Search documents — phrases in quotes, prefix*, or OR' autocomplete="off" autofocus>
+    <button type="submit">Search</button>
+  </form>
+  <div class="meta" id="search-meta">Type a query and press Enter.</div>
+  <section class="hits" id="hits"></section>
+
+  <div class="panels">
+    <form class="panel" id="add-form">
+      <h2>Add document</h2>
+      <input id="add-title" placeholder="Title" autocomplete="off">
+      <textarea id="add-text" placeholder="Body text — indexed with BM25 and positions"></textarea>
+      <div class="row">
+        <button type="submit">Add to index</button>
+        <span class="status" id="add-status"></span>
+      </div>
+    </form>
+
+    <div class="panel">
+      <h2>PDF upload / extract</h2>
+      <input id="pdf-file" type="file" accept="application/pdf,.pdf">
+      <input id="pdf-title" placeholder="Title for the indexed PDF (optional)" autocomplete="off">
+      <div class="row">
+        <button id="pdf-index" type="button">Extract &amp; index</button>
+        <button id="pdf-preview" class="ghost" type="button">Extract preview</button>
+      </div>
+      <div class="status" id="pdf-status"></div>
+      <pre class="out hidden" id="pdf-out"></pre>
+    </div>
+  </div>
+</main>
+</div>
+<footer>
+  <div class="wrap">API: <code>GET /api/search?q=…&amp;k=10</code> · <code>POST /api/index</code> · <code>POST /api/pdf</code> · <code>POST /api/extract</code> · <code>GET /api/stats</code></div>
+</footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const hitsEl = $('hits');
+const metaEl = $('search-meta');
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MiB';
+}
+function setStatus(el, text, cls) {
+  el.textContent = text;
+  el.className = 'status' + (cls ? ' ' + cls : '');
+}
+
+async function refreshStats() {
+  try {
+    const res = await fetch('/api/stats');
+    if (!res.ok) return;
+    const s = await res.json();
+    $('s-docs').textContent = s.docs;
+    $('s-terms').textContent = s.terms;
+    $('s-postings').textContent = s.postings;
+    $('s-bytes').textContent = fmtBytes(s.index_bytes);
+  } catch (e) {}
+}
+
+function renderHits(data) {
+  hitsEl.replaceChildren();
+  const hits = data.hits || [];
+  metaEl.textContent = hits.length
+    ? hits.length + ' result' + (hits.length === 1 ? '' : 's') + ' · ' + Number(data.ms).toFixed(2) + ' ms · ' + data.total_docs + ' documents indexed'
+    : 'No matching documents · ' + Number(data.ms).toFixed(2) + ' ms · ' + data.total_docs + ' documents indexed';
+  for (const h of hits) {
+    const card = document.createElement('article');
+    card.className = 'hit';
+    const top = document.createElement('div'); top.className = 'top';
+    const h3 = document.createElement('h3'); h3.textContent = h.title || '(untitled)';
+    const score = document.createElement('span'); score.className = 'score'; score.textContent = 'score ' + Number(h.score).toFixed(3) + ' · doc #' + h.doc_id;
+    top.append(h3, score);
+    const src = document.createElement('div'); src.className = 'src'; src.textContent = h.source || '';
+    const snip = document.createElement('div'); snip.className = 'snippet';
+    snip.innerHTML = h.snippet_html || ''; // server HTML-escapes text and wraps matches in <mark>
+    card.append(top, src, snip);
+    hitsEl.appendChild(card);
+  }
+}
+
+async function runSearch(q) {
+  const url = '/api/search?q=' + encodeURIComponent(q) + '&k=10';
+  metaEl.textContent = 'searching…';
+  try {
+    const res = await fetch(url);
+    if (!res.ok) { metaEl.textContent = 'search error: HTTP ' + res.status; return; }
+    renderHits(await res.json());
+  } catch (e) { metaEl.textContent = 'search failed: ' + e; }
+}
+
+$('search-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  runSearch($('q').value.trim());
+});
+
+$('add-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const status = $('add-status');
+  const title = $('add-title').value.trim();
+  const text = $('add-text').value;
+  if (!text.trim()) { setStatus(status, 'body text is required', 'err'); return; }
+  setStatus(status, 'indexing…');
+  try {
+    const res = await fetch('/api/index', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: title || 'Untitled', text }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setStatus(status, 'error: ' + (data.detail || res.status), 'err'); return; }
+    setStatus(status, 'indexed as doc #' + data.doc_id, 'ok');
+    $('add-title').value = '';
+    $('add-text').value = '';
+    await refreshStats();
+    if ($('q').value.trim()) runSearch($('q').value.trim());
+  } catch (err) { setStatus(status, 'request failed: ' + err, 'err'); }
+});
+
+async function pdfBytes() {
+  const f = $('pdf-file').files[0];
+  if (!f) return null;
+  return await f.arrayBuffer();
+}
+
+$('pdf-index').addEventListener('click', async () => {
+  const status = $('pdf-status');
+  const buf = await pdfBytes();
+  if (!buf) { setStatus(status, 'choose a PDF file first', 'err'); return; }
+  setStatus(status, 'extracting and indexing…');
+  const title = $('pdf-title').value.trim();
+  const url = '/api/pdf' + (title ? '?title=' + encodeURIComponent(title) : '');
+  try {
+    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/pdf' }, body: buf });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setStatus(status, 'error: ' + (data.detail || res.status), 'err'); return; }
+    setStatus(status, 'indexed "' + data.title + '" as doc #' + data.doc_id + ' (' + data.pages + ' pages, ' + data.chars + ' chars, ' + Number(data.ms).toFixed(1) + ' ms)', 'ok');
+    await refreshStats();
+    runSearch($('q').value.trim());
+  } catch (err) { setStatus(status, 'upload failed: ' + err, 'err'); }
+});
+
+$('pdf-preview').addEventListener('click', async () => {
+  const status = $('pdf-status');
+  const out = $('pdf-out');
+  const buf = await pdfBytes();
+  if (!buf) { setStatus(status, 'choose a PDF file first', 'err'); return; }
+  setStatus(status, 'extracting…');
+  try {
+    const res = await fetch('/api/extract', { method: 'POST', headers: { 'content-type': 'application/pdf' }, body: buf });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setStatus(status, 'error: ' + (data.detail || res.status), 'err'); out.classList.add('hidden'); return; }
+    setStatus(status, data.pages.length + ' page(s), ' + data.chars + ' chars, ' + Number(data.ms).toFixed(1) + ' ms', 'ok');
+    out.textContent = (data.pages || []).map((p) => '--- page ' + p.n + ' ---\n' + p.text).join('\n\n');
+    out.classList.remove('hidden');
+  } catch (err) { setStatus(status, 'extract failed: ' + err, 'err'); }
+});
+
+refreshStats();
+</script>
+</body>
+</html>
+"###

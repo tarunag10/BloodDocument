@@ -1,0 +1,549 @@
+namespace blooddocument
+
+const DEFAULT_DATA: str = "data/index.bdidx"
+const DEFAULT_PORT: str = "8113"
+
+priv fn usage() -> str {
+    "usage: blooddocument <command> [args]\n\ncommands:\n  extract <file.pdf> [--json]\n  index <dir|file> --data FILE\n  search \"<query>\" --data FILE [--k 10] [--json]\n  bench [n_docs] [--corpus DIR] [--queries FILE] [--k 10] [--reps 5]\n  bench-extract <dir>\n  serve [--port 8113] [--data FILE]\n  help\n"
+}
+
+priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch { _ => fallback }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => Vec.new<u8>()
+    }
+}
+
+priv fn read_text_soft(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => ""
+    }
+}
+
+priv fn ends_with(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let start: u64 = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if std.text.byte(s, start + i) != std.text.byte(suffix, i) { return false }
+    }
+    true
+}
+
+priv fn base_name(path: str) -> str {
+    let last: u64 = 0
+    for i in 0..path.len() {
+        if std.text.byte(path, i) == 47u8 { last = i + 1 }
+    }
+    slice_str(path, last, path.len())
+}
+
+priv fn stem(path: str) -> str {
+    let b: str = base_name(path)
+    let dot: u64 = 0
+    let seen: bool = false
+    for i in 0..b.len() {
+        if std.text.byte(b, i) == 46u8 { dot = i; seen = true }
+    }
+    if seen && dot > 0 { slice_str(b, 0, dot) } else { b }
+}
+
+priv fn collect_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return
+    }
+    for e in entries {
+        let name: str = e.name.clone()
+        if name == "." || name == ".." { continue }
+        let child: str = if dir == "/" { "/${name}" } else { std.path.join(dir, name) }
+        if e.kind is std.sys.FileKind.Dir {
+            collect_files(child, mut out)
+        } else if e.kind is std.sys.FileKind.File {
+            out.push(child)
+        }
+    }
+}
+
+priv fn load_index(path: str) -> Index needs { std.sys.Fs } {
+    if path.len() == 0 { return Index.new() }
+    let raw: Vec<u8> = read_bytes(path)
+    if raw.len() == 0 { return Index.new() }
+    Index.decode(raw.view_of()) ?? Index.new()
+}
+
+priv fn save_index(path: str, ix: Index) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    let parent: str = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => ""
+    }
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent) ?? ()
+    }
+    let blob: Vec<u8> = ix.encode()
+    let _ = try { std.sys.Fs.write_atomic(path, blob.view_of())? } catch { _ => () }
+}
+
+priv fn seed_samples(mut ix: Index) {
+    let _a: u32 = ix.add_doc(
+        "BloodDocument overview",
+        "BloodDocument is a document engine written in Blood. It extracts text from PDF files, builds an incremental BM25 inverted index with positional postings, and serves search over HTTP with a browser UI. Phrase queries match consecutive tokens and prefix queries match a token prefix.",
+        "builtin:overview",
+    )
+    let _b: u32 = ix.add_doc(
+        "BM25 ranking",
+        "BM25 scores documents with term frequency saturation and inverse document frequency. The parameters k1 and b control saturation and length normalization. A title boost gives matches in the title more weight. Ties break deterministically by document id.",
+        "builtin:bm25",
+    )
+    let _c: u32 = ix.add_doc(
+        "PDF text extraction",
+        "The PDF reader parses classic cross reference tables, cross reference streams, object streams and FlateDecode streams. A content stream interpreter tracks text state operators Tm Td TJ Tj and applies ToUnicode CMaps and Latin-1 fallbacks for simple fonts.",
+        "builtin:pdf",
+    )
+    let _d: u32 = ix.add_doc(
+        "Highlighted snippets",
+        "Search hits include an HTML-escaped snippet with matched tokens wrapped in mark elements. A sliding window picks the densest cluster of matches around the query terms so the highlighted result stays short and readable.",
+        "builtin:snippets",
+    )
+    let _e: u32 = ix.add_doc(
+        "Phrase and boolean queries",
+        "Query syntax supports quoted phrases, prefix terms ending in a star, and OR groups. Terms separated by spaces are combined with AND semantics; every AND group must match and an OR group needs at least one matching clause.",
+        "builtin:queries",
+    )
+    let _f: u32 = ix.add_doc(
+        "Persistence",
+        "The index is saved as a compact binary file with magic bytes, the document table and sorted term dictionary with positional postings. Dead documents stay in the file so document ids remain stable across delete and add cycles.",
+        "builtin:persistence",
+    )
+}
+
+priv fn load_or_seed(path: str) -> Index needs { std.sys.Fs } {
+    let raw: Vec<u8> = if path.len() > 0 { read_bytes(path) } else { Vec.new<u8>() }
+    let ix: Index = if raw.len() > 0 { Index.decode(raw.view_of()) ?? Index.new() } else { Index.new() }
+    if ix.total_docs() > 0 { return ix }
+    let seeded: Index = Index.new()
+    seed_samples(mut seeded)
+    if path.len() > 0 { save_index(path, seeded) }
+    seeded
+}
+
+@derive(std.Json)
+struct PageJson {
+    n: u32,
+    text: str,
+}
+
+@derive(std.Json)
+struct ExtractJson {
+    pages: Vec<PageJson>,
+    chars: u64,
+}
+
+priv fn cmd_extract(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let e: Extracted = try {
+        let pdf: Vec<u8> = read_bytes(args[1].clone())
+        extract_text(pdf.view_of())?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("blooddocument: extract failed: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    if has_flag(args, "--json") {
+        let pages: Vec<PageJson> = Vec.with_capacity<PageJson>(e.pages.len())
+        for i in 0..e.pages.len() {
+            pages.push(PageJson { n: e.pages[i].n, text: e.pages[i].text.clone() })
+        }
+        std.sys.Stdio.write_out("${std.json.encode(ExtractJson { pages, chars: e.chars })}\n") ?? ()
+    } else {
+        for i in 0..e.pages.len() {
+            if i > 0 { std.sys.Stdio.write_out("\n\n") ?? () }
+            std.sys.Stdio.write_out(e.pages[i].text.clone()) ?? ()
+        }
+        std.sys.Stdio.write_out("\n") ?? ()
+    }
+    0u8
+}
+
+priv fn cmd_index(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let target: str = args[1].clone()
+    let data_path: str = flag_value(args, "--data", DEFAULT_DATA)
+    let paths: Vec<str> = Vec.with_capacity<str>(32)
+    let is_dir: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(target.clone())?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        _ => false
+    }
+    if is_dir {
+        collect_files(target, mut paths)
+    } else {
+        paths.push(target)
+    }
+    paths.sort_by_key(|p: str| -> str { p.clone() })
+    let ix: Index = load_index(data_path)
+    let added: u64 = 0
+    for i in 0..paths.len() {
+        let p: str = paths[i].clone()
+        if ends_with(p, ".pdf") {
+            let raw: Vec<u8> = read_bytes(p.clone())
+            if raw.len() == 0 { continue }
+            let txt: Option<str> = try { .Some(extract_all_text(raw.view_of())?) } catch { _ => .None }
+            match txt {
+                .Some(body) => {
+                    let _id: u32 = ix.upsert(stem(p.clone()), body, p.clone())
+                    added += 1
+                }
+                .None => ()
+            }
+        } else if ends_with(p, ".txt") || ends_with(p, ".md") {
+            let body: str = read_text_soft(p.clone())
+            if body.len() == 0 { continue }
+            let _id: u32 = ix.upsert(stem(p.clone()), body, p.clone())
+            added += 1
+        }
+    }
+    save_index(data_path.clone(), ix)
+    std.sys.Stdio.write_out("indexed ${added} docs (live ${ix.doc_count()}) -> ${data_path}\n") ?? ()
+    0u8
+}
+
+@derive(std.Json)
+struct SearchHitJson {
+    doc_id: u32,
+    title: str,
+    score: f64,
+    snippet_html: str,
+    source: str,
+}
+
+@derive(std.Json)
+struct SearchJson {
+    hits: Vec<SearchHitJson>,
+    total_docs: u64,
+}
+
+priv fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let q: str = args[1].clone()
+    let data_path: str = flag_value(args, "--data", DEFAULT_DATA)
+    let k: u64 = parse_u64_or(flag_value(args, "--k", "10"), 10u64)
+    let ix: Index = load_index(data_path)
+    let hits: Vec<Hit> = ix.search(q, k)
+    if has_flag(args, "--json") {
+        let out: Vec<SearchHitJson> = Vec.with_capacity<SearchHitJson>(hits.len())
+        for i in 0..hits.len() {
+            out.push(SearchHitJson {
+                doc_id: hits[i].doc,
+                title: hits[i].title.clone(),
+                score: hits[i].score,
+                snippet_html: hits[i].snippet.clone(),
+                source: hits[i].source.clone(),
+            })
+        }
+        std.sys.Stdio.write_out("${std.json.encode(SearchJson { hits: out, total_docs: ix.doc_count() })}\n") ?? ()
+    } else {
+        for i in 0..hits.len() {
+            std.sys.Stdio.write_out("#${hits[i].doc} score=${hits[i].score} ${hits[i].title}\n    ${hits[i].snippet}\n") ?? ()
+        }
+        if hits.len() == 0 {
+            std.sys.Stdio.write_out("no hits (${ix.doc_count()} docs indexed)\n") ?? ()
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------- benchmarks
+
+@derive(std.Json)
+struct ExtractFileJson {
+    name: str,
+    chars: u64,
+    pages: u64,
+}
+
+@derive(std.Json)
+struct ExtractBenchJson {
+    files: u64,
+    bytes: u64,
+    pages: u64,
+    chars: u64,
+    total_ns: u64,
+    docs_per_s: f64,
+    mb_per_s: f64,
+    per_file: Vec<ExtractFileJson>,
+}
+
+priv fn cmd_bench_extract(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: blooddocument bench-extract <dir>")
+        return 2u8
+    }
+    let dir: str = args[1].clone()
+    let paths: Vec<str> = Vec.new<str>()
+    collect_files(dir, mut paths)
+    paths.sort_by_key(|p: str| -> str { p.clone() })
+    let files: u64 = 0
+    let bytes: u64 = 0
+    let pages: u64 = 0
+    let chars: u64 = 0
+    let per_file: Vec<ExtractFileJson> = Vec.with_capacity<ExtractFileJson>(paths.len())
+    let t0: u64 = std.perf.now_ns()
+    for i in 0..paths.len() {
+        let p: str = paths[i].clone()
+        if !ends_with(p, ".pdf") { continue }
+        let raw: Vec<u8> = read_bytes(p.clone())
+        if raw.len() == 0 { continue }
+        bytes += raw.len()
+        let extracted: Option<Extracted> = try { .Some(extract_text(raw.view_of())?) } catch { _ => .None }
+        match extracted {
+            .Some(e) => {
+                files += 1
+                pages += e.pages.len()
+                chars += e.chars
+                per_file.push(ExtractFileJson { name: base_name(p.clone()), chars: e.chars, pages: e.pages.len() })
+            }
+            .None => ()
+        }
+    }
+    let t1: u64 = std.perf.now_ns()
+    let elapsed: f64 = (t1 - t0).to_f64() / 1_000_000_000.0
+    let dps: f64 = if elapsed > 0.0 { files.to_f64() / elapsed } else { 0.0 }
+    let mbps: f64 = if elapsed > 0.0 { (bytes.to_f64() / 1048576.0) / elapsed } else { 0.0 }
+    let out: ExtractBenchJson = ExtractBenchJson {
+        files, bytes, pages, chars, total_ns: t1 - t0, docs_per_s: dps, mb_per_s: mbps, per_file,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(out)}\n") ?? ()
+    0u8
+}
+
+@derive(std.Json)
+struct BenchJson {
+    mode: str,
+    docs: u64,
+    terms: u64,
+    postings: u64,
+    index_bytes: u64,
+    build_ns: u64,
+    index_docs_per_s: f64,
+    k: u64,
+    queries: u64,
+    reps: u64,
+    query_p50_ns: u64,
+    query_p95_ns: u64,
+    qps: f64,
+    top1: Vec<str>,
+}
+
+priv fn synthetic_body(i: u64) -> str {
+    let vocab: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "iota", "kappa", "lambda", "search", "index", "document", "phrase", "ranking", "vector", "stream", "object", "token", "window"]
+    let b: std.text.Builder = std.text.Builder.with_capacity(1200)
+    let state: u64 = i * 2654435761u64 + 17u64
+    for w in 0..180u64 {
+        if w > 0 { b.push_str(" ") }
+        let pick: u64 = (state + w * 97u64 + i * 31u64) % vocab.len()
+        b.push_str(vocab[pick].clone())
+    }
+    b.finish()
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let corpus: str = flag_value(args, "--corpus", "")
+    let queries_file: str = flag_value(args, "--queries", "")
+    let k: u64 = parse_u64_or(flag_value(args, "--k", "10"), 10u64)
+    let reps: u64 = parse_u64_or(flag_value(args, "--reps", "5"), 5u64)
+    let queries: Vec<str> = Vec.new<str>()
+    if queries_file.len() > 0 {
+        let text: str = read_text_soft(queries_file)
+        for line in text.lines() {
+            let t: str = line.trim()
+            if t.len() > 0 { queries.push(t.clone()) }
+        }
+    }
+    if queries.len() == 0 {
+        queries.push("alpha beta".clone())
+        queries.push("search index document".clone())
+        queries.push("\"phrase ranking\"".clone())
+        queries.push("token win*".clone())
+        queries.push("vector OR stream".clone())
+    }
+    let ix: Index = Index.new()
+    let mode: str = if corpus.len() > 0 { "corpus".clone() } else { "synthetic".clone() }
+    let docs: u64 = 0
+    let t0: u64 = std.perf.now_ns()
+    if corpus.len() > 0 {
+        let paths: Vec<str> = Vec.new<str>()
+        collect_files(corpus, mut paths)
+        paths.sort_by_key(|p: str| -> str { p.clone() })
+        for i in 0..paths.len() {
+            let p: str = paths[i].clone()
+            if !ends_with(p, ".pdf") { continue }
+            let raw: Vec<u8> = read_bytes(p.clone())
+            if raw.len() == 0 { continue }
+            let txt: Option<str> = try { .Some(extract_all_text(raw.view_of())?) } catch { _ => .None }
+            match txt {
+                .Some(body) => {
+                    let _id: u32 = ix.add_doc(stem(p.clone()), body, p.clone())
+                    docs += 1
+                }
+                .None => ()
+            }
+        }
+    } else {
+        let n: u64 = if args.len() >= 2 { parse_u64_or(args[1].clone(), 1000u64) } else { 1000u64 }
+        for i in 0..n {
+            let _id: u32 = ix.add_doc("synthetic ${i}", synthetic_body(i), "synthetic:${i}")
+        }
+        docs = n
+    }
+    let t1: u64 = std.perf.now_ns()
+    let build_ns: u64 = t1 - t0
+    let blob: Vec<u8> = ix.encode()
+    let index_bytes: u64 = blob.len()
+    let postings: u64 = ix.posting_count()
+    let terms: u64 = ix.terms.len()
+    let qns: Vec<u64> = Vec.with_capacity<u64>(queries.len())
+    let top1: Vec<str> = Vec.with_capacity<str>(queries.len())
+    let total_q_ns: u64 = 0
+    let nreps: u64 = if reps == 0 { 1u64 } else { reps }
+    for qi in 0..queries.len() {
+        let q: str = queries[qi].clone()
+        let last_top: str = ""
+        let q0: u64 = std.perf.now_ns()
+        for r in 0..nreps {
+            let hits: Vec<Scored> = ix.rank(q.clone(), k)
+            if hits.len() > 0 {
+                last_top = ix.docs[hits[0].doc.to_u64()].source.clone()
+            }
+        }
+        let q1: u64 = std.perf.now_ns()
+        let per: u64 = (q1 - q0) / nreps
+        qns.push(per)
+        top1.push(last_top)
+        total_q_ns += per
+    }
+    let sorted: Vec<u64> = qns.clone()
+    sorted.sort_by_key(|x: u64| -> u64 { x.clone() })
+    let nq: u64 = sorted.len()
+    let p50: u64 = if nq > 0 { sorted[nq * 50u64 / 100u64] } else { 0u64 }
+    let p95: u64 = if nq > 0 {
+        let idx: u64 = nq * 95u64 / 100u64
+        sorted[if idx >= nq { nq - 1 } else { idx }]
+    } else { 0u64 }
+    let elapsed: f64 = build_ns.to_f64() / 1_000_000_000.0
+    let idps: f64 = if elapsed > 0.0 { docs.to_f64() / elapsed } else { 0.0 }
+    let qps: f64 = if total_q_ns > 0 { nq.to_f64() / (total_q_ns.to_f64() / 1_000_000_000.0) } else { 0.0 }
+    let out: BenchJson = BenchJson {
+        mode,
+        docs,
+        terms,
+        postings,
+        index_bytes,
+        build_ns,
+        index_docs_per_s: idps,
+        k,
+        queries: nq,
+        reps: nreps,
+        query_p50_ns: p50,
+        query_p95_ns: p95,
+        qps,
+        top1,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(out)}\n") ?? ()
+    0u8
+}
+
+priv fn serve(port: u16, data_path: str) -> u8 needs { std.sys.Host } {
+    provide { App(data_path.clone()) } {
+        std.sys.Stdio.eprintln("blooddocument: http://127.0.0.1:${port} data=${data_path}")
+        try {
+            http.serve(port)?
+            0u8
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("blooddocument: serve failed")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return 0u8
+    }
+    let cmd: str = args[0].clone()
+    match cmd {
+        "help" | "--help" | "-h" => {
+            std.sys.Stdio.write_out(usage()) ?? ()
+            0u8
+        }
+        "extract" => cmd_extract(args.clone()),
+        "index" => cmd_index(args.clone()),
+        "search" => cmd_search(args.clone()),
+        "bench" => cmd_bench(args.clone()),
+        "bench-extract" => cmd_bench_extract(args.clone()),
+        "serve" => {
+            let port_s: str = flag_value(args.clone(), "--port", DEFAULT_PORT)
+            let port: u64 = parse_u64_or(port_s, 8113u64)
+            let data_path: str = flag_value(args.clone(), "--data", DEFAULT_DATA)
+            let parent: str = try {
+                std.path.parent(data_path.clone())?
+            } catch {
+                std.NotFound { .. } => ""
+            }
+            if parent.len() > 0 {
+                std.sys.Fs.make_dir_all(parent) ?? ()
+            }
+            serve(port.to_u16(), data_path)
+        }
+        _ => {
+            std.sys.Stdio.eprintln(usage())
+            2u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}

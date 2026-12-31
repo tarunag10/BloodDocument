@@ -1,4 +1,0 @@
-# Optional local document adapters; review PyMuPDF's AGPL/commercial licence before proprietary distribution.
-PyMuPDF==1.26.6
-Pillow==13.0.0
-lxml==6.1.1

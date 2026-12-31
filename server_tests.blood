@@ -1,0 +1,176 @@
+namespace blooddocument
+
+const SAMPLE_PDF: str = r###"%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 54 >>
+stream
+BT /F1 12 Tf 72 720 Td (Hello HTTP PDF document) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000345 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+442
+%%EOF
+"###
+
+fn body_text(res: http.Response) -> str {
+    std.text.from_utf8_lossy(res.body.as_bytes())
+}
+
+fn json_head(method: http.Method, target: str, body: str) -> http.Response needs { http.App } {
+    http.call(method, target, "content-type: application/json\r\n", body)
+}
+
+test "serves the search UI at /" {
+    provide { std.sys.SystemFs, App("") } {
+        let res: http.Response = http.call(.Get, "/")
+        assert res.status == 200u16
+        assert res.content_type.starts_with("text/html")
+        let html: str = body_text(res)
+        assert html.contains("BloodDocument")
+        assert html.contains("<form")
+        assert html.contains("/api/search")
+        assert html.contains("/api/index")
+        assert html.contains("/api/pdf")
+        assert !html.contains("cdn.")
+    }
+}
+
+test "health and stats report the seeded corpus" {
+    provide { std.sys.SystemFs, App("") } {
+        let h: http.Response = http.call(.Get, "/api/health")
+        assert h.status == 200u16
+        let ht: str = body_text(h)
+        assert ht.contains("\"ok\":true")
+        assert ht.contains("\"docs\":6")
+        let s: http.Response = http.call(.Get, "/api/stats")
+        assert s.status == 200u16
+        let st: str = body_text(s)
+        assert st.contains("\"docs\":6")
+        assert st.contains("\"postings\":")
+    }
+}
+
+test "index, search, list, get, delete over the API" {
+    provide { std.sys.SystemFs, App("") } {
+        let created: http.Response = json_head(.Post, "/api/index", r#"{"title":"Alpha Guide","text":"The quick brown fox jumps over the lazy inverted index"}"#)
+        assert created.status == 201u16
+        let ct: str = body_text(created)
+        assert ct.contains("\"doc_id\":6")
+
+        let search: http.Response = http.call(.Get, "/api/search?q=inverted%20index&k=5")
+        assert search.status == 200u16
+        let st: str = body_text(search)
+        assert st.contains("\"title\":\"Alpha Guide\"")
+        assert st.contains("<mark>inverted</mark>")
+        assert st.contains("\"total_docs\":7")
+        assert st.contains("\"ms\":")
+
+        let list: http.Response = http.call(.Get, "/api/documents")
+        assert list.status == 200u16
+        let lt: str = body_text(list)
+        assert lt.contains("Alpha Guide")
+        assert lt.contains("\"doc_id\":6")
+
+        let doc: http.Response = http.call(.Get, "/api/documents/6")
+        assert doc.status == 200u16
+        let dt: str = body_text(doc)
+        assert dt.contains("\"text\":\"The quick brown fox")
+        assert dt.contains("\"title\":\"Alpha Guide\"")
+
+        let missing: http.Response = http.call(.Get, "/api/documents/999")
+        assert missing.status == 404u16
+        let badid: http.Response = http.call(.Get, "/api/documents/notanumber")
+        assert badid.status == 400u16
+
+        let del: http.Response = http.call(.Delete, "/api/documents/6")
+        assert del.status == 204u16
+        let del2: http.Response = http.call(.Delete, "/api/documents/6")
+        assert del2.status == 404u16
+        let gone: http.Response = http.call(.Get, "/api/documents/6")
+        assert gone.status == 404u16
+        let after: http.Response = http.call(.Get, "/api/search?q=inverted")
+        assert after.status == 200u16
+        assert !body_text(after).contains("Alpha Guide")
+    }
+}
+
+test "invalid requests return 400 and unknown routes 404" {
+    provide { std.sys.SystemFs, App("") } {
+        let bad: http.Response = json_head(.Post, "/api/index", "{broken")
+        assert bad.status == 400u16
+        let empty: http.Response = json_head(.Post, "/api/index", r#"{"title":"x","text":""}"#)
+        assert empty.status == 400u16
+        let missing_field: http.Response = json_head(.Post, "/api/index", r#"{"title":"only"}"#)
+        assert missing_field.status == 400u16
+        let no_body: http.Response = http.call(.Post, "/api/extract", "content-type: application/pdf\r\n", "")
+        assert no_body.status == 400u16
+        let bad_pdf: http.Response = http.call(.Post, "/api/extract", "content-type: application/pdf\r\n", "not a pdf at all")
+        assert bad_pdf.status == 400u16
+        let not_found: http.Response = http.call(.Get, "/api/nope")
+        assert not_found.status == 404u16
+        let wrong_method: http.Response = http.call(.Delete, "/api/search")
+        assert wrong_method.status == 405u16
+    }
+}
+
+test "extract endpoint returns pages and chars" {
+    provide { std.sys.SystemFs, App("") } {
+        let res: http.Response = http.call(.Post, "/api/extract", "content-type: application/pdf\r\n", SAMPLE_PDF)
+        assert res.status == 200u16
+        let t: str = body_text(res)
+        assert t.contains("Hello HTTP PDF document")
+        assert t.contains("\"n\":1")
+        assert t.contains("\"chars\":")
+        assert t.contains("\"ms\":")
+    }
+}
+
+test "pdf upload extracts and indexes the document" {
+    provide { std.sys.SystemFs, App("") } {
+        let res: http.Response = http.call(.Post, "/api/pdf?title=Uploaded%20Paper", "content-type: application/pdf\r\n", SAMPLE_PDF)
+        assert res.status == 201u16
+        let t: str = body_text(res)
+        assert t.contains("\"doc_id\":6")
+        assert t.contains("\"title\":\"Uploaded Paper\"")
+        assert t.contains("\"pages\":1")
+        let search: http.Response = http.call(.Get, "/api/search?q=uploaded%20paper")
+        assert search.status == 200u16
+        assert body_text(search).contains("\"doc_id\":6")
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        assert body_text(stats).contains("\"docs\":7")
+    }
+}
+
+test "phrase query only matches adjacent tokens over HTTP" {
+    provide { std.sys.SystemFs, App("") } {
+        let _a: http.Response = json_head(.Post, "/api/index", r#"{"title":"one","text":"red fox jumps"}"#)
+        let _b: http.Response = json_head(.Post, "/api/index", r#"{"title":"two","text":"fox red jumps"}"#)
+        let q: http.Response = http.call(.Get, "/api/search?q=%22red%20fox%22")
+        assert q.status == 200u16
+        let t: str = body_text(q)
+        assert t.contains("\"title\":\"one\"")
+        assert !t.contains("\"title\":\"two\"")
+    }
+}

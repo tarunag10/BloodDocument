@@ -1,0 +1,337 @@
+namespace blooddocument
+
+test "phrase query matches only adjacent tokens in order" {
+    let ix: Index = Index.new()
+    let a: u32 = ix.add_doc("one", "the red fox jumps high", "a")
+    let _b: u32 = ix.add_doc("two", "red quick fox", "b")
+    let _c: u32 = ix.add_doc("three", "a fox red tale", "c")
+    let hits: Vec<Scored> = ix.rank("\"red fox\"", 5)
+    assert hits.len() == 1
+    assert hits[0].doc == a
+    let both: Vec<Scored> = ix.rank("red fox", 5)
+    assert both.len() == 3
+}
+
+test "boolean OR and prefix queries" {
+    let ix: Index = Index.new()
+    let a: u32 = ix.add_doc("a", "alpha one", "a")
+    let b: u32 = ix.add_doc("b", "delta two", "b")
+    let _c: u32 = ix.add_doc("c", "gamma three", "c")
+    let or_hits: Vec<Scored> = ix.rank("alpha OR delta", 5)
+    assert or_hits.len() == 2
+    let pfx: Vec<Scored> = ix.rank("alp*", 5)
+    assert pfx.len() == 1
+    assert pfx[0].doc == a
+    let and_hits: Vec<Scored> = ix.rank("alpha delta", 5)
+    assert and_hits.len() == 0
+    let mixed: Vec<Scored> = ix.rank("alpha OR delta two", 5)
+    assert mixed.len() == 1
+    assert mixed[0].doc == b
+}
+
+test "delete removes from results, replace keeps id, upsert dedupes source" {
+    let ix: Index = Index.new()
+    let a: u32 = ix.add_doc("t", "needle in haystack", "a")
+    let b: u32 = ix.add_doc("t", "another needle", "b")
+    let hits: Vec<Scored> = ix.rank("needle", 5)
+    assert hits.len() == 2
+    let _ = ix.remove_doc(a)
+    let after: Vec<Scored> = ix.rank("needle", 5)
+    assert after.len() == 1
+    assert after[0].doc == b
+    let _ = ix.replace_doc(b, "new", "brand new haystack", "b")
+    assert ix.rank("needle", 5).len() == 0
+    assert ix.rank("brand", 5).len() == 1
+    let id2: u32 = ix.upsert("updated", "fresh content", "b")
+    assert id2 == b
+    assert ix.doc_count() == 1
+    assert ix.docs[b.to_u64()].body == "fresh content"
+    let id3: u32 = ix.upsert("brand new doc", "more content", "c")
+    assert id3 != b
+    assert ix.doc_count() == 2
+}
+
+test "top-k ordering, deterministic tie-break, empty and huge queries" {
+    let ix: Index = Index.new()
+    let a: u32 = ix.add_doc("same", "shared term here", "a")
+    let b: u32 = ix.add_doc("same", "shared term here", "b")
+    let _c: u32 = ix.add_doc("more", "shared term here shared term", "c")
+    let top: Vec<Scored> = ix.rank("shared", 2)
+    assert top.len() == 2
+    assert top[0].score >= top[1].score
+    assert top[0].doc == 2u32
+    let all: Vec<Scored> = ix.rank("shared", 10)
+    assert all.len() == 3
+    // equal scores break by ascending doc id
+    let ties: Vec<Scored> = ix.rank("shared", 10)
+    assert ties[1].doc == a
+    assert ties[2].doc == b
+    assert ix.rank("", 5).len() == 0
+    assert ix.rank("   \"\"  ", 5).len() == 0
+    let huge: str = "x".repeat(100_000)
+    assert ix.rank(huge, 5).len() == 0
+    let _ = ix.add_doc("huge", huge, "d")
+    assert ix.rank(huge, 5).len() == 1
+    assert ix.rank("SHARED", 10).len() == 3
+}
+
+test "search returns escaped highlighted snippets" {
+    let ix: Index = Index.new()
+    let _a: u32 = ix.add_doc("Title <b>", "before <script> alert safety index after", "a")
+    let hits: Vec<Hit> = ix.search("index", 3)
+    assert hits.len() == 1
+    assert hits[0].title == "Title <b>"
+    assert hits[0].snippet.contains("<mark>index</mark>")
+    assert hits[0].snippet.contains("&lt;script&gt;")
+}
+
+// ---- synthetic PDFs built in-test to exercise xref, streams, filters, CMap and layout ----
+
+priv fn pad10(n: u64) -> str {
+    let s: str = "${n}"
+    let b: std.text.Builder = std.text.Builder.with_capacity(12)
+    let pad: u64 = if s.len() < 10 { 10 - s.len() } else { 0 }
+    for _ in 0..pad { b.push_str("0") }
+    b.push_str(s)
+    b.finish()
+}
+
+priv fn content_for(lines: Vec<str>) -> str {
+    let c: std.text.Builder = std.text.Builder.with_capacity(128)
+    c.push_str("BT /F1 12 Tf 72 720 Td")
+    for i in 0..lines.len() {
+        if i > 0 { c.push_str(" 0 -16 Td") }
+        c.push_str(" (")
+        c.push_str(lines[i].clone())
+        c.push_str(") Tj")
+    }
+    c.push_str(" ET")
+    c.finish()
+}
+
+/// Builds a valid PDF with a classic xref table: N pages, each with a literal-string content
+/// stream, one Helvetica font with WinAnsiEncoding.
+fn build_pdf(page_lines: Vec<Vec<str>>) -> Vec<u8> {
+    let n: u64 = page_lines.len()
+    let font_id: u64 = 3 + 2 * n
+    let total: u64 = font_id + 1
+    let b: std.text.Builder = std.text.Builder.with_capacity(4096)
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(total)
+    b.push_str("%PDF-1.4\n")
+    offsets.push(b.len())
+    b.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let kids: std.text.Builder = std.text.Builder.with_capacity(64)
+    kids.push_str("[")
+    for i in 0..n {
+        if i > 0 { kids.push_str(" ") }
+        kids.push_str("${3 + i} 0 R")
+    }
+    kids.push_str("]")
+    offsets.push(b.len())
+    b.push_str("2 0 obj\n<< /Type /Pages /Kids ${kids.finish()} /Count ${n} >>\nendobj\n")
+    for i in 0..n {
+        offsets.push(b.len())
+        b.push_str("${3 + i} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font_id} 0 R >> >> /Contents ${3 + n + i} 0 R >>\nendobj\n")
+    }
+    for i in 0..n {
+        let c: str = content_for(page_lines[i].clone())
+        offsets.push(b.len())
+        b.push_str("${3 + n + i} 0 obj\n<< /Length ${c.len()} >>\nstream\n${c}\nendstream\nendobj\n")
+    }
+    offsets.push(b.len())
+    b.push_str("${font_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+    let xref_at: u64 = b.len()
+    b.push_str("xref\n0 ${total + 1}\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        b.push_str("${pad10(offsets[i])} 00000 n \n")
+    }
+    b.push_str("trailer\n<< /Size ${total + 1} /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    let bytes: std.bytes.Bytes = std.text.into_bytes(b.finish())
+    bytes.into_vec()
+}
+
+fn big_text(seed: str, n: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(n * 8 + 8)
+    for i in 0..n {
+        if i > 0 { b.push_str(" ") }
+        b.push_str(seed)
+        b.push_str("${i}")
+    }
+    b.finish()
+}
+
+test "extracts text from a one-page synthetic pdf" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("Hello World from BloodDocument".clone())
+    lines.push("second line of text".clone())
+    let pages_in: Vec<Vec<str>> = Vec.new()
+    pages_in.push(lines)
+    let pdf: Vec<u8> = build_pdf(pages_in)
+    let got: Vec<PageText> = try { extract_pages(pdf.view_of())? } catch { _ => Vec.new<PageText>() }
+    assert got.len() == 1
+    assert got[0].n == 1u32
+    assert got[0].text.contains("Hello World from BloodDocument")
+    assert got[0].text.contains("second line of text")
+    assert got[0].text.contains("\n")
+}
+
+test "extracts two pages with page numbers" {
+    let p1: Vec<str> = Vec.new()
+    p1.push("page one alpha".clone())
+    let p2: Vec<str> = Vec.new()
+    p2.push("page two beta".clone())
+    let pages_in: Vec<Vec<str>> = Vec.new()
+    pages_in.push(p1)
+    pages_in.push(p2)
+    let pdf: Vec<u8> = build_pdf(pages_in)
+    let e: Extracted = try { extract_text(pdf.view_of())? } catch { _ => Extracted { pages: Vec.new(), chars: 1u64 } }
+    assert e.pages.len() == 2
+    assert e.pages[0].n == 1u32
+    assert e.pages[1].n == 2u32
+    assert e.pages[0].text.contains("page one alpha")
+    assert e.pages[1].text.contains("page two beta")
+    assert !e.pages[0].text.contains("page two")
+    assert e.chars > 20u64
+}
+
+test "flate-compressed content stream is decoded" {
+    // Same single page, but the content stream is FlateDecode with a binary payload.
+    let raw: str = "BT /F1 12 Tf 72 720 Td (compressed hello) Tj ET"
+    let tb: Vec<u8> = Vec.new()
+    tb.push_str(raw)
+    let z: Vec<u8> = std.compress.deflate.deflate_zlib(tb.view_of())
+    let b: std.text.Builder = std.text.Builder.with_capacity(256)
+    b.push_str("%PDF-1.4\n")
+    let stream_head: str = "4 0 obj\n<< /Length ${z.len()} /Filter /FlateDecode >>\nstream\n"
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    b2.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(5)
+    offsets.push(b2.len())
+    b2.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offsets.push(b2.len())
+    b2.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    offsets.push(b2.len())
+    b2.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n")
+    offsets.push(b2.len())
+    b2.push_str(stream_head)
+    b2.push_bytes(z.view_of())
+    b2.push_str("\nendstream\nendobj\n")
+    offsets.push(b2.len())
+    b2.push_str("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let xref_at: u64 = b2.len()
+    b2.push_str("xref\n0 6\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        b2.push_str("${pad10(offsets[i])} 00000 n \n")
+    }
+    b2.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    let _ = b
+    let pdf: Vec<u8> = b2.into_vec()
+    let got: Vec<PageText> = try { extract_pages(pdf.view_of())? } catch { _ => Vec.new<PageText>() }
+    assert got.len() == 1
+    assert got[0].text.contains("compressed hello")
+}
+
+test "respects object stream and xref stream structure" {
+    // Hand-built PDF 1.5 with an /ObjStm holding the page tree and an /XRef stream.
+    // Objects (in objstm): 1 catalog, 2 pages, 3 page. Objects outside: 4 = content stream, 5 = font.
+    let obj1: str = "<< /Type /Catalog /Pages 2 0 R >>"
+    let obj2: str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+    let obj3: str = "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+    let o2_off: u64 = obj1.len()
+    let o3_off: u64 = o2_off + obj2.len()
+    let header: str = "1 0 2 ${o2_off} 3 ${o3_off} "
+    let first: u64 = header.len()
+    let body_txt: str = "${obj1}${obj2}${obj3}"
+    let stm_txt: str = "${header}${body_txt}"
+    let stm_b: Vec<u8> = Vec.new()
+    stm_b.push_str(stm_txt)
+    let z: Vec<u8> = std.compress.deflate.deflate_zlib(stm_b.view_of())
+    let content: str = "BT /F1 12 Tf 72 720 Td (from object stream) Tj ET"
+    let pf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    pf.push_str("%PDF-1.5\n")
+    let off4: u64 = pf.len()
+    pf.push_str("4 0 obj\n<< /Length ${content.len()} >>\nstream\n${content}\nendstream\nendobj\n")
+    let off5: u64 = pf.len()
+    pf.push_str("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let off6: u64 = pf.len()
+    pf.push_str("6 0 obj\n<< /Type /ObjStm /N 3 /First ${first} /Length ${z.len()} /Filter /FlateDecode >>\nstream\n")
+    pf.push_bytes(z.view_of())
+    pf.push_str("\nendstream\nendobj\n")
+    // xref stream object 7: W [1 2 1], entries 0..7
+    // index 0: free; 1..3: type 2 in objstm 6 with idx 0,1,2; 4: off4; 5: off5; 6: off6; 7: self
+    let off7: u64 = pf.len()
+    let xb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    // entry 0: type 0, f2 0, f3 0
+    xb.push_byte(0u8); xb.push_byte(0u8); xb.push_byte(0u8); xb.push_byte(0u8)
+    for idx in 0..3u64 {
+        xb.push_byte(2u8); xb.push_byte(0u8); xb.push_byte(6u8); xb.push_byte(idx.to_u8())
+    }
+    func_push_entry(mut xb, 1u8, off4)
+    func_push_entry(mut xb, 1u8, off5)
+    func_push_entry(mut xb, 1u8, off6)
+    func_push_entry(mut xb, 1u8, off7)
+    let xraw: Vec<u8> = xb.into_vec()
+    let xr: Vec<u8> = Vec.new()
+    xr.push_str("7 0 obj\n<< /Type /XRef /Size 8 /W [1 2 1] /Root 1 0 R /Length ${xraw.len()} /Filter /FlateDecode >>\nstream\n")
+    let xz: Vec<u8> = std.compress.deflate.deflate_zlib(xraw.view_of())
+    pf.push_str("7 0 obj\n<< /Type /XRef /Size 8 /W [1 2 1] /Root 1 0 R /Length ${xz.len()} /Filter /FlateDecode >>\nstream\n")
+    pf.push_bytes(xz.view_of())
+    pf.push_str("\nendstream\nendobj\nstartxref\n${off7}\n%%EOF\n")
+    let pdf: Vec<u8> = pf.into_vec()
+    let got: Vec<PageText> = try { extract_pages(pdf.view_of())? } catch { _ => Vec.new<PageText>() }
+    assert got.len() == 1
+    assert got[0].text.contains("from object stream")
+}
+
+priv fn func_push_entry(mut b: std.bytes.Bytes, typ: u8, off: u64) {
+    b.push_byte(typ)
+    b.push_byte(((off >> 8) & 255u64).to_u8())
+    b.push_byte((off & 255u64).to_u8())
+    b.push_byte(0u8)
+}
+
+test "toUnicode CMap maps custom codes" {
+    // content uses codes 1 and 2; ToUnicode maps 0001 -> 'A', 0002 -> 'B' (bfchar)
+    // and a bfrange 0003..0004 -> 0043 ('C'), 0044 ('D'). Font is Type0 Identity-H.
+    let cmap: str = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange 3 beginbfchar <0001> <0041> <0002> <0042> <0005> <0048> endbfchar 1 beginbfrange <0003> <0004> <0043> endbfrange endcmap end end"
+    let content: str = "BT /F1 12 Tf 72 720 Td <0001000200030004> Tj ET"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("%PDF-1.4\n")
+    let offs: Vec<u64> = Vec.with_capacity<u64>(6)
+    offs.push(b.len())
+    b.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    offs.push(b.len())
+    b.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    offs.push(b.len())
+    b.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>\nendobj\n")
+    offs.push(b.len())
+    b.push_str("4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /Fake /Encoding /Identity-H /ToUnicode 5 0 R >>\nendobj\n")
+    offs.push(b.len())
+    b.push_str("5 0 obj\n<< /Length ${cmap.len()} >>\nstream\n${cmap}\nendstream\nendobj\n")
+    offs.push(b.len())
+    b.push_str("6 0 obj\n<< /Length ${content.len()} >>\nstream\n${content}\nendstream\nendobj\n")
+    let xref_at: u64 = b.len()
+    b.push_str("xref\n0 7\n0000000000 65535 f \n")
+    for i in 0..offs.len() { b.push_str("${pad10(offs[i])} 00000 n \n") }
+    b.push_str("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${xref_at}\n%%EOF\n")
+    let pdf: Vec<u8> = b.into_vec()
+    let got: Vec<PageText> = try { extract_pages(pdf.view_of())? } catch { _ => Vec.new<PageText>() }
+    assert got.len() == 1
+    assert got[0].text == "ABCD"
+}
+
+test "broken xref falls back to object scan" {
+    let lines: Vec<str> = Vec.new()
+    lines.push("fallback works".clone())
+    let pages_in: Vec<Vec<str>> = Vec.new()
+    pages_in.push(lines)
+    let pdf: Vec<u8> = build_pdf(pages_in)
+    // Corrupt the startxref offset so the table cannot be read at that position.
+    let txt: str = std.text.from_utf8_lossy(pdf.view_of())
+    let bad: str = txt.replace("startxref\n", "startxref\n999999999")
+    let bb: Vec<u8> = Vec.new()
+    bb.push_str(bad)
+    let got: Vec<PageText> = try { extract_pages(bb.view_of())? } catch { _ => Vec.new<PageText>() }
+    assert got.len() == 1
+    assert got[0].text.contains("fallback works")
+}

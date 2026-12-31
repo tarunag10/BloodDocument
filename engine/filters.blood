@@ -1,0 +1,219 @@
+namespace blooddocument
+
+/// Stream filter decoders used by the PDF reader. Each returns `.None` on malformed input.
+pub fn flate_decode(raw: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options.default()) catch {
+        _ => return .None
+    }
+    .Some(out)
+}
+
+/// `ASCIIHexDecode`: hex digits up to `>`, whitespace ignored, odd digit padded with 0.
+pub fn asciihex_decode(raw: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len() / 2 + 1)
+    let hi: i32 = -1
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == 62u8 { break }
+        let h: i32 = hex_val(b)
+        if h < 0 { continue }
+        if hi < 0 {
+            hi = h
+        } else {
+            out.push((hi * 16 + h).to_u8())
+            hi = -1
+        }
+    }
+    if hi >= 0 { out.push((hi * 16).to_u8()) }
+    .Some(out)
+}
+
+/// `ASCII85Decode` (btoa/Adobe flavour, `z` shortcut, optional `~>` terminator).
+pub fn ascii85_decode(raw: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len() * 4 / 5 + 4)
+    let grp: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == 126u8 {
+            if i + 1 < raw.len() && raw[i + 1] == 62u8 { break }
+            continue
+        }
+        if is_ws(b) { continue }
+        if b == 122u8 && n == 0 {
+            out.push(0u8)
+            out.push(0u8)
+            out.push(0u8)
+            out.push(0u8)
+            continue
+        }
+        if b < 33u8 || b > 117u8 { return .None }
+        grp[n] = (b - 33u8).to_u32()
+        n += 1
+        if n == 5 {
+            let v: u32 = grp[0] * 52200625u32 + grp[1] * 614125u32 + grp[2] * 7225u32 + grp[3] * 85u32 + grp[4]
+            out.push(((v >> 24) & 255u32).to_u8())
+            out.push(((v >> 16) & 255u32).to_u8())
+            out.push(((v >> 8) & 255u32).to_u8())
+            out.push((v & 255u32).to_u8())
+            n = 0
+        }
+        if out.len() > MAX_STREAM { return .None }
+    }
+    if n > 0 {
+        let k: u64 = n
+        while k < 5 {
+            grp[k] = 84u32
+            k += 1
+        }
+        let v: u32 = grp[0] * 52200625u32 + grp[1] * 614125u32 + grp[2] * 7225u32 + grp[3] * 85u32 + grp[4]
+        let take: u64 = n - 1
+        for j in 0..take {
+            let sh: u64 = 24 - 8 * j
+            out.push(((v >> sh.to_u32()) & 255u32).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+/// `RunLengthDecode`.
+pub fn runlength_decode(raw: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len() * 2 + 4)
+    let i: u64 = 0
+    while i < raw.len() {
+        let l: u8 = raw[i]
+        i += 1
+        if l == 128u8 { break }
+        if l < 128u8 {
+            let n: u64 = l.to_u64() + 1
+            if i + n > raw.len() { return .None }
+            for k in 0..n { out.push(raw[i + k]) }
+            i += n
+        } else {
+            if i >= raw.len() { return .None }
+            let v: u8 = raw[i]
+            i += 1
+            let n: u64 = 257u64 - l.to_u64()
+            for _ in 0..n { out.push(v) }
+        }
+        if out.len() > MAX_STREAM { return .None }
+    }
+    .Some(out)
+}
+
+pub fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p: i64 = a + b - c
+    let pa: i64 = abs_i64(p - a)
+    let pb: i64 = abs_i64(p - b)
+    let pc: i64 = abs_i64(p - c)
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    c
+}
+
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+/// PNG (10-15) and TIFF 2 predictors over decoded rows; predictor <= 1 returns the input copy.
+pub fn apply_predictor(data: Vec<u8>, predictor: i64, columns: i64, colors: i64, bpc: i64) -> Vec<u8> {
+    if predictor <= 1 || columns <= 0 || colors <= 0 || bpc <= 0 { return data.clone() }
+    let row_len: u64 = ((columns * colors * bpc + 7) / 8).to_u64()
+    let bpp: u64 = ((colors * bpc + 7) / 8).to_u64()
+    if row_len == 0 || data.len() == 0 { return data.clone() }
+    if predictor == 2 {
+        let out: Vec<u8> = data.clone()
+        let rows: u64 = data.len() / row_len
+        for r in 0..rows {
+            let base: u64 = r * row_len
+            for i in bpp..row_len {
+                out[base + i] = out[base + i] + out[base + i - bpp]
+            }
+        }
+        return out
+    }
+    let stride: u64 = row_len + 1
+    let rows: u64 = data.len() / stride
+    let out: Vec<u8> = Vec.with_capacity<u8>(rows * row_len)
+    let prev: Vec<u8> = Vec.filled<u8>(row_len, 0u8)
+    let row: Vec<u8> = Vec.filled<u8>(row_len, 0u8)
+    for r in 0..rows {
+        let base: u64 = r * stride
+        let ft: u8 = data[base]
+        for i in 0..row_len {
+            let x: i64 = data[base + 1 + i].to_i64()
+            let a: i64 = if i >= bpp { row[i - bpp].to_i64() } else { 0 }
+            let up: i64 = prev[i].to_i64()
+            let c: i64 = if i >= bpp { prev[i - bpp].to_i64() } else { 0 }
+            let v: i64 = if ft == 0u8 { x }
+                else if ft == 1u8 { x + a }
+                else if ft == 2u8 { x + up }
+                else if ft == 3u8 { x + (a + up) / 2 }
+                else if ft == 4u8 { x + paeth(a, up, c) }
+                else { x }
+            row[i] = (v % 256).to_u8()
+            out.push(row[i])
+        }
+        for i in 0..row_len { prev[i] = row[i] }
+    }
+    out
+}
+
+/// Parses one `/DecodeParms` dictionary into (predictor, columns, colors, bpc).
+pub fn predictor_params(p: Val) -> (i64, i64, i64, i64) {
+    let pred: i64 = val_int(val_get(p.clone(), "Predictor") ?? .Null) ?? 1
+    let cols: i64 = val_int(val_get(p.clone(), "Columns") ?? .Null) ?? 1
+    let colors: i64 = val_int(val_get(p.clone(), "Colors") ?? .Null) ?? 1
+    let bpc: i64 = val_int(val_get(p, "BitsPerComponent") ?? .Null) ?? 8
+    (pred, cols, colors, bpc)
+}
+
+/// Applies a filter chain in order. Unknown filters (`DCTDecode`, `LZWDecode`, images) pass
+/// through unchanged so callers still see the raw bytes.
+pub fn decode_chain(raw: [u8], filters: Vec<str>, parms: Vec<Val>) -> Option<Vec<u8>> {
+    let cur: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    cur.push_bytes(raw)
+    for i in 0..filters.len() {
+        let f: str = filters[i]
+        let p: Val = if i < parms.len() { parms[i].clone() } else { .Null }
+        if f == "FlateDecode" || f == "Fl" {
+            let next: Vec<u8> = flate_decode(cur.view_of()) ?? return .None
+            let (pred, cols, colors, bpc) = predictor_params(p)
+            cur = apply_predictor(next, pred, cols, colors, bpc)
+        } else if f == "ASCIIHexDecode" || f == "AHx" {
+            cur = asciihex_decode(cur.view_of()) ?? return .None
+        } else if f == "ASCII85Decode" || f == "A85" {
+            cur = ascii85_decode(cur.view_of()) ?? return .None
+        } else if f == "RunLengthDecode" || f == "RL" {
+            cur = runlength_decode(cur.view_of()) ?? return .None
+        } else {
+            // pass-through (images, LZW)
+        }
+        if cur.len() > MAX_STREAM { return .None }
+    }
+    .Some(cur)
+}
+
+test "ascii hex, ascii85 and run length decoders" {
+    let hx: Vec<u8> = asciihex_decode("48 65 6c6c6f>") ?? []
+    assert std.text.from_utf8_lossy(hx.view_of()) == "Hello"
+    let a85: Vec<u8> = ascii85_decode("87cURD]j7BEbo80~>") ?? []
+    assert std.text.from_utf8_lossy(a85.view_of()) == "Hello world!"
+    let rl: Vec<u8> = runlength_decode([2u8, 65u8, 66u8, 67u8, 254u8, 120u8, 128u8]) ?? []
+    assert std.text.from_utf8_lossy(rl.view_of()) == "ABCxxx"
+}
+
+test "flate decode round trips and predictor 12 undoes PNG Up" {
+    let text: str = "the quick brown fox jumps over the lazy dog"
+    let tb: Vec<u8> = Vec.new()
+    tb.push_str(text)
+    let enc: Vec<u8> = std.compress.deflate.deflate_zlib(tb.view_of())
+    let dec: Vec<u8> = flate_decode(enc.view_of()) ?? []
+    assert std.text.from_utf8_lossy(dec.view_of()) == text
+    // two rows of 4 bytes with PNG Up filter (type 2)
+    let raw: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 2u8, 4u8, 6u8, 8u8]
+    let up: Vec<u8> = [2u8, 1u8, 2u8, 3u8, 4u8, 2u8, 1u8, 2u8, 3u8, 4u8]
+    let back: Vec<u8> = apply_predictor(up, 12, 4, 1, 8)
+    assert back.len() == 8
+    for i in 0..8 { assert back[i] == raw[i] }
+}

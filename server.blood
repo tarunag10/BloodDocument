@@ -1,0 +1,341 @@
+namespace blooddocument
+
+const MAX_PDF_BYTES: u64 = 16_777_216
+const MAX_JSON_BYTES: u64 = 8_388_608
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/health"),
+        http.post_route("/api/index"),
+        http.get_route("/api/search"),
+        http.get_route("/api/documents"),
+        http.get_route("/api/documents/{id}"),
+        http.delete_route("/api/documents/{id}"),
+        http.post_route("/api/extract"),
+        http.post_route("/api/pdf"),
+        http.get_route("/api/stats"),
+    ]
+}
+
+@derive(std.Json)
+struct IndexBody {
+    title: str,
+    text: str,
+}
+
+@derive(std.Json)
+struct IndexResult {
+    doc_id: u32,
+}
+
+@derive(std.Json)
+struct HitJson {
+    doc_id: u32,
+    title: str,
+    score: f64,
+    snippet_html: str,
+    source: str,
+}
+
+@derive(std.Json)
+struct SearchResult {
+    hits: Vec<HitJson>,
+    ms: f64,
+    total_docs: u64,
+}
+
+@derive(std.Json)
+struct DocSummary {
+    doc_id: u32,
+    title: str,
+    source: str,
+    title_len: u32,
+    body_len: u32,
+}
+
+@derive(std.Json)
+struct DocDetail {
+    doc_id: u32,
+    title: str,
+    text: str,
+    source: str,
+    title_len: u32,
+    body_len: u32,
+}
+
+@derive(std.Json)
+struct PageJsonS {
+    n: u32,
+    text: str,
+}
+
+@derive(std.Json)
+struct ExtractResult {
+    pages: Vec<PageJsonS>,
+    chars: u64,
+    ms: f64,
+}
+
+@derive(std.Json)
+struct PdfResult {
+    doc_id: u32,
+    title: str,
+    pages: u32,
+    chars: u64,
+    ms: f64,
+}
+
+@derive(std.Json)
+struct Stats {
+    docs: u64,
+    total_docs: u64,
+    terms: u64,
+    postings: u64,
+    index_bytes: u64,
+}
+
+@derive(std.Json)
+struct Health {
+    ok: bool,
+    docs: u64,
+    version: str,
+}
+
+fn bytes_to_text(b: [u8]) -> str {
+    let v: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    v.push_bytes(b)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+fn query_of(req: http.Request) -> str {
+    bytes_to_text(req.query())
+}
+
+fn query_value(qstr: str, key: str) -> str {
+    try {
+        std.url.query_param(qstr.clone(), key)?
+    } catch {
+        _ => ""
+    }
+}
+
+fn persist_blob(state: std.sync.Shared<std.sync.Mutex<Index>>, data_path: str) needs { std.sys.Fs } {
+    if data_path.len() == 0 { return }
+    let blob: Vec<u8> = std.sync.Shared.with_mutex(state, { s => s.encode() })
+    let _ = try {
+        std.sys.Fs.write_atomic(data_path.clone(), blob.view_of())?
+    } catch {
+        _ => ()
+    }
+}
+
+fn extract_or_none(body: [u8]) -> Option<Extracted> {
+    try {
+        .Some(extract_text(body)?)
+    } catch {
+        _ => .None
+    }
+}
+
+fn dispatch(
+    state: std.sync.Shared<std.sync.Mutex<Index>>,
+    data_path: str,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    match req.route_id() {
+        0u32 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        1u32 => {
+            let docs: u64 = std.sync.Shared.with_mutex(state, { s => s.doc_count() })
+            http.Response.json(200, Health { ok: true, docs, version: "0.4.0" })
+        }
+        2u32 => {
+            let body: [u8] = req.body_bytes()
+            if body.len() > MAX_JSON_BYTES {
+                return http.Response.error_json(413, "payload_too_large", "body exceeds 8 MiB")
+            }
+            let parsed: IndexBody = std.json.decode_bytes<IndexBody>(body) catch {
+                _ => return http.Response.error_json(400, "invalid_json", "body must be {\"title\":\"...\",\"text\":\"...\"}")
+            }
+            if parsed.text.len() == 0 {
+                return http.Response.error_json(400, "invalid_text", "text must not be empty")
+            }
+            let title: str = if parsed.title.len() == 0 { "Untitled".clone() } else { parsed.title.clone() }
+            let doc_id: u32 = std.sync.Shared.with_mutex(state, { mut s =>
+                let id: u32 = s.add_doc(title.clone(), parsed.text.clone(), "api".clone())
+                id
+            })
+            persist_blob(state, data_path.clone())
+            http.Response.json(201, IndexResult { doc_id })
+        }
+        3u32 => {
+            let qstr: str = query_of(req)
+            let q: str = query_value(qstr.clone(), "q")
+            let k_raw: u64 = std.num.parse_u64(query_value(qstr.clone(), "k")) catch { _ => 10u64 }
+            let k: u64 = if k_raw < 1u64 { 1u64 } else if k_raw > 50u64 { 50u64 } else { k_raw }
+            let t0: u64 = std.perf.now_ns()
+            let hits: Vec<Hit> = std.sync.Shared.with_mutex(state, { s => s.search(q.clone(), k) })
+            let total_docs: u64 = std.sync.Shared.with_mutex(state, { s => s.doc_count() })
+            let t1: u64 = std.perf.now_ns()
+            let out: Vec<HitJson> = Vec.with_capacity<HitJson>(hits.len())
+            for i in 0..hits.len() {
+                out.push(HitJson {
+                    doc_id: hits[i].doc,
+                    title: hits[i].title.clone(),
+                    score: hits[i].score,
+                    snippet_html: hits[i].snippet.clone(),
+                    source: hits[i].source.clone(),
+                })
+            }
+            let ms: f64 = (t1 - t0).to_f64() / 1_000_000.0
+            http.Response.json(200, SearchResult { hits: out, ms, total_docs })
+        }
+        4u32 => {
+            let list: Vec<DocSummary> = std.sync.Shared.with_mutex(state, { s =>
+                let out: Vec<DocSummary> = Vec.with_capacity<DocSummary>(s.docs.len())
+                for d in s.docs {
+                    if d.alive {
+                        out.push(DocSummary {
+                            doc_id: d.id,
+                            title: d.title.clone(),
+                            source: d.source.clone(),
+                            title_len: d.title_len,
+                            body_len: d.body_len,
+                        })
+                    }
+                }
+                out
+            })
+            http.Response.json(200, list)
+        }
+        5u32 => {
+            let raw_id: str = req.param(0u64) ?? ""
+            let id64: u64 = std.num.parse_u64(raw_id) catch {
+                _ => return http.Response.error_json(400, "invalid_id", "id must be a non-negative integer")
+            }
+            let id: u32 = if id64 > 4294967295u64 { 4294967295u32 } else { id64.to_u32() }
+            let found: Option<DocDetail> = std.sync.Shared.with_mutex(state, { s =>
+                let idx: u64 = id.to_u64()
+                if idx < s.docs.len() && s.docs[idx].alive {
+                    let d: Doc = s.docs[idx].clone()
+                    .Some(DocDetail {
+                        doc_id: d.id,
+                        title: d.title.clone(),
+                        text: d.body.clone(),
+                        source: d.source.clone(),
+                        title_len: d.title_len,
+                        body_len: d.body_len,
+                    })
+                } else {
+                    .None
+                }
+            })
+            match found {
+                .Some(doc) => http.Response.json(200, doc),
+                .None => http.Response.error_json(404, "not_found", "document not found"),
+            }
+        }
+        6u32 => {
+            let raw_id: str = req.param(0u64) ?? ""
+            let id64: u64 = std.num.parse_u64(raw_id) catch {
+                _ => return http.Response.error_json(400, "invalid_id", "id must be a non-negative integer")
+            }
+            let id: u32 = if id64 > 4294967295u64 { 4294967295u32 } else { id64.to_u32() }
+            let removed: bool = std.sync.Shared.with_mutex(state, { mut s => s.remove_doc(id) })
+            if removed {
+                persist_blob(state, data_path.clone())
+                http.Response.no_content()
+            } else {
+                http.Response.error_json(404, "not_found", "document not found")
+            }
+        }
+        7u32 => {
+            let body: [u8] = req.body_bytes()
+            if body.len() == 0u64 {
+                return http.Response.error_json(400, "empty_body", "body must be PDF bytes")
+            }
+            if body.len() > MAX_PDF_BYTES {
+                return http.Response.error_json(413, "payload_too_large", "PDF exceeds 16 MiB")
+            }
+            let t0: u64 = std.perf.now_ns()
+            match extract_or_none(body) {
+                .Some(e) => {
+                    let pages: Vec<PageJsonS> = Vec.with_capacity<PageJsonS>(e.pages.len())
+                    for i in 0..e.pages.len() {
+                        pages.push(PageJsonS { n: e.pages[i].n, text: e.pages[i].text.clone() })
+                    }
+                    let t1: u64 = std.perf.now_ns()
+                    http.Response.json(200, ExtractResult { pages, chars: e.chars, ms: (t1 - t0).to_f64() / 1_000_000.0 })
+                }
+                .None => http.Response.error_json(400, "invalid_pdf", "could not extract text from PDF"),
+            }
+        }
+        8u32 => {
+            let body: [u8] = req.body_bytes()
+            if body.len() == 0u64 {
+                return http.Response.error_json(400, "empty_body", "body must be PDF bytes")
+            }
+            if body.len() > MAX_PDF_BYTES {
+                return http.Response.error_json(413, "payload_too_large", "PDF exceeds 16 MiB")
+            }
+            let qstr: str = query_of(req)
+            let title_q: str = query_value(qstr.clone(), "title")
+            let title: str = if title_q.len() == 0 { "Uploaded PDF".clone() } else { title_q.clone() }
+            let t0: u64 = std.perf.now_ns()
+            match extract_or_none(body) {
+                .Some(e) => {
+                    let b: std.text.Builder = std.text.Builder.with_capacity(e.chars + 16)
+                    for i in 0..e.pages.len() {
+                        if i > 0 { b.push_str("\n\n") }
+                        b.push_str(e.pages[i].text.clone())
+                    }
+                    let full: str = b.finish()
+                    let npages: u32 = e.pages.len().to_u32()
+                    let chars: u64 = e.chars
+                    let doc_id: u32 = std.sync.Shared.with_mutex(state, { mut s =>
+                        s.add_doc(title.clone(), full.clone(), "upload:${title}".clone())
+                    })
+                    persist_blob(state, data_path.clone())
+                    let t1: u64 = std.perf.now_ns()
+                    http.Response.json(201, PdfResult { doc_id, title, pages: npages, chars, ms: (t1 - t0).to_f64() / 1_000_000.0 })
+                }
+                .None => http.Response.error_json(400, "invalid_pdf", "could not extract text from PDF"),
+            }
+        }
+        9u32 => {
+            let stats: Stats = std.sync.Shared.with_mutex(state, { s =>
+                Stats {
+                    docs: s.doc_count(),
+                    total_docs: s.total_docs(),
+                    terms: s.terms.len(),
+                    postings: s.posting_count(),
+                    index_bytes: s.encode().len(),
+                }
+            })
+            http.Response.json(200, stats)
+        }
+        _ => http.Response.error_json(404, "not_found", "route not found"),
+    }
+}
+
+fn init_state(data_path: str) -> std.sync.Shared<std.sync.Mutex<Index>> needs { std.sys.Fs } {
+    std.sync.Shared.new_mutex<Index>(load_or_seed(data_path))
+}
+
+/// `http.App` layer: routes the document JSON API and the inline search UI. The index is loaded
+/// from `data_path` at startup (seeded with sample documents when missing) and saved on mutation.
+pub layer App(data_path: str): http.App needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Index>> = init_state(data_path)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        dispatch(state, data_path.clone(), req)
+    }
+}

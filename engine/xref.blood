@@ -1,0 +1,310 @@
+namespace blooddocument
+
+/// Cross-reference resolution: classic xref tables, xref streams (`/Type /XRef`), `/Prev` chains,
+/// object streams (`/Type /ObjStm`) and a byte-scan fallback when the table is broken.
+@derive(Eq, Show, Copy)
+pub struct XEntry {
+    pub kind: u8,
+    pub at: u64,
+    pub idx: u32,
+}
+
+/// kind: 0 = absent/free, 1 = byte offset in the file, 2 = (at = stream object number, idx = slot)
+pub struct Xref {
+    pub entries: Vec<XEntry>,
+    pub trailer: Dict,
+}
+
+pub fn Xref.new() -> Xref {
+    Xref { entries: Vec.with_capacity<XEntry>(64), trailer: Dict.new() }
+}
+
+pub struct PdfDoc {
+    pub xref: Xref,
+    pub cache: Vec<Option<Val>>,
+    pub state: Vec<u8>,
+}
+
+pub fn entries_ensure(mut xs: Vec<XEntry>, n: u64) {
+    if xs.len() >= n { return }
+    if n > MAX_OBJS + 16u64 { return }
+    while xs.len() < n { xs.push(XEntry { kind: 0, at: 0, idx: 0 }) }
+}
+
+pub fn merge_dict(mut dst: Dict, src: Dict) {
+    for e in src.entries {
+        if dst.get(e.key) is .None {
+            dst.put(e.key.clone(), e.val.clone())
+        }
+    }
+}
+
+/// Last occurrence of `lit` inside `data[from..to]`.
+pub fn find_last(data: [u8], lit: [u8], from: u64, to: u64) -> Option<u64> {
+    let n: u64 = lit.len()
+    if n == 0 || to < n || to > data.len() { return .None }
+    let start: u64 = if from > to - n { to - n } else { from }
+    let found: Option<u64> = .None
+    let i: u64 = start
+    while i + n <= to {
+        if starts_with_bytes(data, i, lit) { found = .Some(i) }
+        i += 1
+    }
+    found
+}
+
+/// First occurrence of `lit` inside `data[from..to]`.
+pub fn find_bytes(data: [u8], lit: [u8], from: u64, to: u64) -> Option<u64> {
+    let n: u64 = lit.len()
+    if n == 0 || to > data.len() { return .None }
+    let i: u64 = from
+    while i + n <= to {
+        if starts_with_bytes(data, i, lit) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// One indirect object header plus dictionary and raw (still encoded) stream bytes.
+pub struct RawObj {
+    pub num: u32,
+    pub dict: Dict,
+    pub has_stream: bool,
+    pub stream_at: u64,
+    pub stream_len: u64,
+}
+
+/// Parses `num gen obj <value>` at `at` (whitespace skipped). For streams, `/Length` is used when
+/// it is a direct non-negative integer that fits the file, else the bytes before `endstream` are
+/// taken. Does not decode filters.
+pub fn parse_indirect(data: [u8], mut at: u64) -> Option<RawObj> {
+    skip_ws(data, mut at)
+    let nv: Option<Val> = parse_number(data, mut at)
+    let num: i64 = match nv {
+        .Some(.Int(i)) => i,
+        _ => return .None,
+    }
+    skip_ws(data, mut at)
+    let gv: Option<Val> = parse_number(data, mut at)
+    let gen: i64 = match gv {
+        .Some(.Int(g)) => g,
+        _ => return .None,
+    }
+    let _g: u16 = gen.to_u16()
+    skip_ws(data, mut at)
+    if !starts_with_bytes(data, at, "obj") { return .None }
+    at += 3
+    let v: Option<Val> = parse_val(data, mut at, 0u64)
+    let dict: Dict = match v {
+        .Some(x) => match val_dict(x) {
+            .Some(d) => d,
+            .None => Dict.new(),
+        },
+        .None => return .None,
+    }
+    let after_val: u64 = at
+    skip_ws(data, mut at)
+    if !starts_with_bytes(data, at, "stream") {
+        return .Some(RawObj {
+            num: num.to_u32(),
+            dict,
+            has_stream: false,
+            stream_at: 0,
+            stream_len: 0,
+        })
+    }
+    let _unused: u64 = after_val
+    at += 6
+    if at < data.len() && data[at] == 13u8 { at += 1 }
+    if at < data.len() && data[at] == 10u8 { at += 1 }
+    let start: u64 = at
+    let len_opt: Option<Val> = dict.get("Length")
+    let len_v: i64 = match len_opt {
+        .Some(.Int(l)) => l,
+        .Some(.Real(f)) => f.to_i64(),
+        _ => -1,
+    }
+    let end: u64 = if len_v >= 0 && start + len_v.to_u64() <= data.len() {
+        start + len_v.to_u64()
+    } else {
+        let limit: u64 = std.num.min<u64>(data.len(), start + MAX_STREAM)
+        let e: u64 = find_bytes(data, "endstream", start, limit) ?? return .None
+        let trimmed: u64 = e
+        if trimmed > start && data[trimmed - 1] == 10u8 { trimmed -= 1 }
+        if trimmed > start && data[trimmed - 1] == 13u8 { trimmed -= 1 }
+        trimmed
+    }
+    .Some(RawObj {
+        num: num.to_u32(),
+        dict,
+        has_stream: true,
+        stream_at: start,
+        stream_len: end - start,
+    })
+}
+
+/// Parses the classic `xref` table body (caller already consumed the `xref` keyword) and its
+/// `trailer` dictionary. Existing entries are kept (newest xref wins).
+pub fn parse_classic_xref(data: [u8], mut at: u64, mut xref: Xref) -> bool {
+    loop {
+        skip_ws(data, mut at)
+        if starts_with_bytes(data, at, "trailer") {
+            at += 7
+            skip_ws(data, mut at)
+            let tv: Option<Val> = parse_val(data, mut at, 0u64)
+            match tv {
+                .Some(.Dict(td)) => merge_dict(mut xref.trailer, td),
+                _ => return false,
+            }
+            return true
+        }
+        let fv: Option<Val> = parse_number(data, mut at)
+        let first: i64 = match fv {
+            .Some(.Int(i)) => i,
+            _ => return false,
+        }
+        skip_ws(data, mut at)
+        let cv: Option<Val> = parse_number(data, mut at)
+        let count: i64 = match cv {
+            .Some(.Int(c)) => c,
+            _ => return false,
+        }
+        if first < 0 || count < 0 || first.to_u64() + count.to_u64() > MAX_OBJS {
+            return false
+        }
+        entries_ensure(mut xref.entries, first.to_u64() + count.to_u64())
+        for k in 0..count.to_u64() {
+            skip_ws(data, mut at)
+            let ov: Option<Val> = parse_number(data, mut at)
+            let off: i64 = match ov {
+                .Some(.Int(i)) => i,
+                _ => return false,
+            }
+            skip_ws(data, mut at)
+            let gv: Option<Val> = parse_number(data, mut at)
+            let _g: i64 = match gv {
+                .Some(.Int(i)) => i,
+                _ => return false,
+            }
+            skip_ws(data, mut at)
+            if at >= data.len() { return false }
+            let flag: u8 = data[at]
+            at += 1
+            if flag == 110u8 || flag == 102u8 {
+                let num: u64 = first.to_u64() + k
+                if num < xref.entries.len() {
+                    if flag == 110u8 && xref.entries[num].kind == 0 {
+                        xref.entries[num] = XEntry { kind: 1, at: off.to_u64(), idx: 0 }
+                    } else if flag == 102u8 && xref.entries[num].kind == 0 {
+                        xref.entries[num] = XEntry { kind: 1, at: 0, idx: 0 }
+                    }
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Reads a big-endian unsigned field of `w` bytes from `buf` at `at`.
+pub fn read_be(buf: [u8], at: u64, w: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..w {
+        let b: u64 = if at + k < buf.len() { buf[at + k].to_u64() } else { 0u64 }
+        v = (v << 8) | b
+    }
+    v
+}
+
+/// Decodes an xref stream body (`/W`, `/Index`) into entries. Newest entries win.
+pub fn apply_xref_stream(data: [u8], mut xref: Xref, dict: Dict) -> bool {
+    let wv: Option<Val> = dict.get("W")
+    let ws: Vec<Val> = match wv {
+        .Some(.Arr(xs)) => xs,
+        _ => return false,
+    }
+    if ws.len() < 3 { return false }
+    let w1: u64 = (val_int(ws[0].clone()) ?? return false).to_u64()
+    let w2: u64 = (val_int(ws[1].clone()) ?? return false).to_u64()
+    let w3: u64 = (val_int(ws[2].clone()) ?? return false).to_u64()
+    let wh: u64 = w1 + w2 + w3
+    if wh == 0 { return false }
+    let size: u64 = (val_int(dict.get("Size") ?? .Null) ?? 0i64).to_u64()
+    let index: Vec<u64> = Vec.new()
+    match dict.get("Index") {
+        .Some(.Arr(xs)) => {
+            for x in xs {
+                if val_int(x) is .Some(i) { index.push(i.to_u64()) }
+            }
+        }
+        _ => {
+            index.push(0u64)
+            index.push(size)
+        }
+    }
+    let filters: Vec<str> = direct_filters(dict)
+    let parms: Vec<Val> = direct_parms(dict, filters.len())
+    let decoded: Vec<u8> = decode_chain(data, filters, parms) ?? return false
+    let at: u64 = 0
+    for pair in 0..index.len() / 2 {
+        let first: u64 = index[pair * 2]
+        let count: u64 = index[pair * 2 + 1]
+        if first + count > MAX_OBJS { return false }
+        entries_ensure(mut xref.entries, first + count)
+        for k in 0..count {
+            if at + wh > decoded.len() { return true }
+            let f1: u64 = read_be(decoded.view_of(), at, w1)
+            let f2: u64 = read_be(decoded.view_of(), at + w1, w2)
+            let f3: u64 = read_be(decoded.view_of(), at + w1 + w2, w3)
+            at += wh
+            let typ: u64 = if w1 == 0 { 1u64 } else { f1 }
+            let num: u64 = first + k
+            if num >= xref.entries.len() { continue }
+            if xref.entries[num].kind != 0 { continue }
+            if typ == 1u64 {
+                xref.entries[num] = XEntry { kind: 1, at: f2, idx: 0 }
+            } else if typ == 2u64 {
+                xref.entries[num] = XEntry { kind: 2, at: f2, idx: f3.to_u32() }
+            }
+        }
+    }
+    true
+}
+
+/// Filter names of a dictionary without resolving references (xref streams use direct names).
+pub fn direct_filters(dict: Dict) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(2)
+    match dict.get("Filter") {
+        .Some(.Name(n)) => out.push(n.clone()),
+        .Some(.Arr(xs)) => {
+            for x in xs {
+                match x {
+                    .Name(n) => out.push(n.clone()),
+                    _ => ()
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// DecodeParms aligned to `n` filters (`.Null` where absent).
+pub fn direct_parms(dict: Dict, n: u64) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity<Val>(n)
+    match dict.get("DecodeParms") {
+        .Some(.Arr(xs)) => {
+            for i in 0..n {
+                if i < xs.len() { out.push(xs[i].clone()) } else { out.push(.Null) }
+            }
+        }
+        .Some(.Dict(d)) => {
+            for i in 0..n { if i == 0 { out.push(.Dict(d.clone())) } else { out.push(.Null) } }
+        }
+        _ => {
+            for _ in 0..n { out.push(.Null) }
+        }
+    }
+    out
+}

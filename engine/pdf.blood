@@ -1,0 +1,408 @@
+namespace blooddocument
+
+/// PDF text extraction engine: tokenizer, object model, xref tables and streams, object streams,
+/// stream filters, ToUnicode CMaps and a content-stream text interpreter. Pure, no effects.
+@derive(Eq, Show, Copy)
+pub enum PdfError {
+    NotPdf,
+    Malformed,
+    Unsupported,
+    Limit,
+}
+
+pub const MAX_OBJS: u64 = 200_000
+pub const MAX_DEPTH: u64 = 64
+pub const MAX_STREAM: u64 = 64_000_000
+pub const MAX_PAGE_DEPTH: u64 = 64
+pub const MAX_PAGES: u64 = 10_000
+
+pub struct DictEntry {
+    pub key: str,
+    pub val: Val,
+}
+
+pub struct Dict {
+    pub entries: Vec<DictEntry>,
+}
+
+pub fn Dict.new() -> Dict {
+    Dict { entries: Vec.with_capacity<DictEntry>(4) }
+}
+
+pub fn Dict.put(mut d: Dict, key: str, val: Val) {  // val is cloned on insert
+    for i in 0..d.entries.len() {
+        if d.entries[i].key == key {
+            d.entries[i].val = val.clone()
+            return
+        }
+    }
+    d.entries.push(DictEntry { key: key.clone(), val: val.clone() })
+}
+
+pub fn Dict.get(d: Dict, key: str) -> Option<Val> {
+    for e in d.entries {
+        if e.key == key { return .Some(e.val.clone()) }
+    }
+    .None
+}
+
+pub enum Val {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Name(str),
+    Str(Vec<u8>),
+    Arr(Vec<Val>),
+    Dict(Dict),
+    Ref(u32, u16),
+    Stream(Dict, Vec<u8>),
+}
+
+pub fn val_dict(v: Val) -> Option<Dict> {
+    match v {
+        .Dict(d) => .Some(d.clone()),
+        .Stream(d, _) => .Some(d.clone()),
+        _ => .None,
+    }
+}
+
+pub fn val_get(v: Val, key: str) -> Option<Val> {
+    match val_dict(v) {
+        .Some(d) => d.get(key),
+        .None => .None,
+    }
+}
+
+pub fn val_name(v: Val) -> Option<str> {
+    match v {
+        .Name(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn val_int(v: Val) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        .Real(f) => .Some(f.to_i64()),
+        _ => .None,
+    }
+}
+
+pub fn val_num(v: Val) -> f64 {
+    match v {
+        .Int(i) => i.to_f64(),
+        .Real(f) => f,
+        _ => 0.0,
+    }
+}
+
+pub fn is_ws(b: u8) -> bool {
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+pub fn is_delim(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 91u8 || b == 93u8
+        || b == 123u8 || b == 125u8 || b == 47u8 || b == 37u8
+}
+
+pub fn skip_ws(data: [u8], mut at: u64) {
+    while at < data.len() {
+        let b: u8 = data[at]
+        if is_ws(b) {
+            at += 1
+        } else if b == 37u8 {
+            at += 1
+            while at < data.len() && data[at] != 10u8 && data[at] != 13u8 { at += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+pub fn starts_with_bytes(data: [u8], at: u64, lit: [u8]) -> bool {
+    if at + lit.len() > data.len() { return false }
+    for i in 0..lit.len() {
+        if data[at + i] != lit[i] { return false }
+    }
+    true
+}
+
+pub fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return b.to_i32() - 48 }
+    if b >= 65u8 && b <= 70u8 { return b.to_i32() - 55 }
+    if b >= 97u8 && b <= 102u8 { return b.to_i32() - 87 }
+    -1
+}
+
+/// `/Name` with `#xx` escapes decoded.
+pub fn parse_name(data: [u8], mut at: u64) -> Option<Val> {
+    if at >= data.len() || data[at] != 47u8 { return .None }
+    at += 1
+    let out: Vec<u8> = Vec.with_capacity<u8>(16)
+    while at < data.len() {
+        let b: u8 = data[at]
+        if is_ws(b) || is_delim(b) { break }
+        if b == 35u8 && at + 2 < data.len() {
+            let hi: i32 = hex_val(data[at + 1])
+            let lo: i32 = hex_val(data[at + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo).to_u8())
+                at += 3
+                continue
+            }
+        }
+        out.push(b)
+        at += 1
+    }
+    .Some(.Name(std.text.from_utf8_lossy(out.view_of())))
+}
+
+/// `(...)` literal string with escapes, nested parens and octal `\ddd`.
+pub fn parse_literal(data: [u8], mut at: u64) -> Option<Val> {
+    if at >= data.len() || data[at] != 40u8 { return .None }
+    at += 1
+    let out: Vec<u8> = Vec.with_capacity<u8>(32)
+    let depth: u64 = 1
+    while at < data.len() {
+        let b: u8 = data[at]
+        at += 1
+        if b == 92u8 {
+            if at >= data.len() { break }
+            let e: u8 = data[at]
+            at += 1
+            if e == 110u8 { out.push(10u8) }
+            else if e == 114u8 { out.push(13u8) }
+            else if e == 116u8 { out.push(9u8) }
+            else if e == 98u8 { out.push(8u8) }
+            else if e == 102u8 { out.push(12u8) }
+            else if e == 40u8 || e == 41u8 || e == 92u8 { out.push(e) }
+            else if e == 13u8 {
+                if at < data.len() && data[at] == 10u8 { at += 1 }
+            } else if e == 10u8 { () }
+            else if e >= 48u8 && e <= 55u8 {
+                let v: u32 = (e - 48u8).to_u32()
+                let k: u64 = 0
+                while k < 2 && at < data.len() && data[at] >= 48u8 && data[at] <= 55u8 {
+                    v = v * 8u32 + (data[at] - 48u8).to_u32()
+                    at += 1
+                    k += 1
+                }
+                out.push((v % 256u32).to_u8())
+            } else { out.push(e) }
+        } else if b == 40u8 {
+            depth += 1
+            out.push(b)
+        } else if b == 41u8 {
+            depth -= 1
+            if depth == 0 { return .Some(.Str(out)) }
+            out.push(b)
+        } else {
+            out.push(b)
+        }
+    }
+    .Some(.Str(out))
+}
+
+/// `<hex>` string; whitespace ignored, odd digit padded with 0.
+pub fn parse_hexstring(data: [u8], mut at: u64) -> Option<Val> {
+    if at >= data.len() || data[at] != 60u8 { return .None }
+    at += 1
+    let out: Vec<u8> = Vec.with_capacity<u8>(16)
+    let hi: i32 = -1
+    while at < data.len() {
+        let b: u8 = data[at]
+        at += 1
+        if b == 62u8 { break }
+        let h: i32 = hex_val(b)
+        if h < 0 { continue }
+        if hi < 0 {
+            hi = h
+        } else {
+            out.push((hi * 16 + h).to_u8())
+            hi = -1
+        }
+    }
+    if hi >= 0 { out.push((hi * 16).to_u8()) }
+    .Some(.Str(out))
+}
+
+test "parse names, literal and hex strings" {
+    let a0: u64 = 0
+    let n: Val = parse_name(r#"/A#20B"#, mut a0) ?? .Null
+    assert val_name(n) == .Some("A B")
+    let a1: u64 = 0
+    let s: Val = parse_literal(r#"(a\(b\)c\n\101)"#, mut a1) ?? .Null
+    match s {
+        .Str(xs) => assert std.text.from_utf8_lossy(xs.view_of()) == "a(b)c\nA",
+        _ => assert false,
+    }
+    let a2: u64 = 0
+    let h: Val = parse_hexstring("<48656c6c6f2>", mut a2) ?? .Null
+    match h {
+        .Str(xs) => assert std.text.from_utf8_lossy(xs.view_of()) == "Hello ",
+        _ => assert false,
+    }
+}
+
+/// Number token: integer or real. Returns `.None` when no digit/sign/dot starts at `at`.
+pub fn parse_number(data: [u8], mut at: u64) -> Option<Val> {
+    if at >= data.len() { return .None }
+    let b0: u8 = data[at]
+    if !((b0 >= 48u8 && b0 <= 57u8) || b0 == 43u8 || b0 == 45u8 || b0 == 46u8) { return .None }
+    let neg: bool = b0 == 45u8
+    if b0 == 43u8 || b0 == 45u8 { at += 1 }
+    let ip: f64 = 0.0
+    let digits: u64 = 0
+    while at < data.len() && data[at] >= 48u8 && data[at] <= 57u8 {
+        ip = ip * 10.0 + (data[at] - 48u8).to_f64()
+        digits += 1
+        at += 1
+    }
+    let is_real: bool = false
+    let fp: f64 = 0.0
+    let scale: f64 = 1.0
+    if at < data.len() && data[at] == 46u8 {
+        is_real = true
+        at += 1
+        while at < data.len() && data[at] >= 48u8 && data[at] <= 57u8 {
+            fp = fp * 10.0 + (data[at] - 48u8).to_f64()
+            scale *= 10.0
+            digits += 1
+            at += 1
+        }
+    }
+    if digits == 0 { return .None }
+    let sign: f64 = if neg { -1.0 } else { 1.0 }
+    if is_real {
+        return .Some(.Real(sign * (ip + fp / scale)))
+    }
+    .Some(.Int(sign.to_i64() * ip.to_i64()))
+}
+
+pub fn parse_val(data: [u8], mut at: u64, depth: u64) -> Option<Val> {
+    if depth > MAX_DEPTH { return .None }
+    skip_ws(data, mut at)
+    if at >= data.len() { return .None }
+    let b: u8 = data[at]
+    if b == 47u8 { return parse_name(data, mut at) }
+    if b == 40u8 { return parse_literal(data, mut at) }
+    if b == 60u8 {
+        if at + 1 < data.len() && data[at + 1] == 60u8 { return parse_dict(data, mut at, depth + 1) }
+        return parse_hexstring(data, mut at)
+    }
+    if b == 91u8 { return parse_array(data, mut at, depth + 1) }
+    if (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8 {
+        let first: Val = parse_number(data, mut at) ?? return .None
+        let after1: u64 = at
+        match first.clone() {
+            .Int(n) => {
+                if n >= 0 {
+                    skip_ws(data, mut at)
+                    let gv: Option<Val> = parse_number(data, mut at)
+                    match gv {
+                        .Some(.Int(g)) => {
+                            if g >= 0 {
+                                skip_ws(data, mut at)
+                                if at < data.len() && data[at] == 82u8
+                                    && (at + 1 >= data.len() || is_ws(data[at + 1]) || is_delim(data[at + 1])) {
+                                    at += 1
+                                    return .Some(.Ref(n.to_u32(), g.to_u16()))
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                at = after1
+                return .Some(first)
+            }
+            _ => return .Some(first),
+        }
+    }
+    if starts_with_bytes(data, at, "true") { at += 4; return .Some(.Bool(true)) }
+    if starts_with_bytes(data, at, "false") { at += 5; return .Some(.Bool(false)) }
+    if starts_with_bytes(data, at, "null") { at += 4; return .Some(.Null) }
+    .None
+}
+
+pub fn parse_dict(data: [u8], mut at: u64, depth: u64) -> Option<Val> {
+    if depth > MAX_DEPTH { return .None }
+    if at + 1 >= data.len() || data[at] != 60u8 || data[at + 1] != 60u8 { return .None }
+    at += 2
+    let d: Dict = Dict.new()
+    let count: u64 = 0
+    loop {
+        skip_ws(data, mut at)
+        if at + 1 < data.len() && data[at] == 62u8 && data[at + 1] == 62u8 {
+            at += 2
+            return .Some(.Dict(d))
+        }
+        if at >= data.len() { return .None }
+        if count > 4096u64 { return .None }
+        if data[at] != 47u8 { return .None }
+        let key: Option<Val> = parse_name(data, mut at)
+        let ks: str = match key {
+            .Some(.Name(s)) => s,
+            _ => return .None,
+        }
+        skip_ws(data, mut at)
+        let v: Option<Val> = parse_val(data, mut at, depth)
+        match v {
+            .Some(x) => d.put(ks, x),
+            .None => return .None,
+        }
+        count += 1
+    }
+    .Some(.Dict(d))
+}
+
+pub fn parse_array(data: [u8], mut at: u64, depth: u64) -> Option<Val> {
+    if depth > MAX_DEPTH { return .None }
+    if at >= data.len() || data[at] != 91u8 { return .None }
+    at += 1
+    let out: Vec<Val> = Vec.with_capacity<Val>(4)
+    loop {
+        skip_ws(data, mut at)
+        if at >= data.len() { return .None }
+        if data[at] == 93u8 {
+            at += 1
+            return .Some(.Arr(out))
+        }
+        if out.len() > 4096u64 { return .None }
+        let v: Option<Val> = parse_val(data, mut at, depth)
+        match v {
+            .Some(x) => out.push(x),
+            .None => return .None,
+        }
+    }
+    .Some(.Arr(out))
+}
+
+test "parse nested dict, array, refs and reals" {
+    let src: str = "<< /Type /Page /Kids [1 0 R 2 0 R] /W [1 2 1] /X -0.75 /N 42 /Flag true >>"
+    let a: u64 = 0
+    let v: Val = parse_val(src, mut a, 0u64) ?? .Null
+    let t: Option<Val> = val_get(v.clone(), "Type")
+    assert val_name(t ?? .Null) == .Some("Page")
+    let w: Option<Val> = val_get(v.clone(), "W")
+    match w {
+        .Some(.Arr(items)) => assert items.len() == 3,
+        _ => assert false,
+    }
+    match val_get(v.clone(), "Kids") {
+        .Some(.Arr(kids)) => {
+            assert kids.len() == 2
+            assert kids[0] is .Ref(_)
+            match kids[1] {
+                .Ref(n, g) => { assert n == 2u32; assert g == 0u16 },
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    assert val_num(val_get(v.clone(), "X") ?? .Null) == -0.75
+    assert val_int(val_get(v.clone(), "N") ?? .Null) == .Some(42)
+    let f: Val = val_get(v, "Flag") ?? .Null
+    assert f is .Bool(_)
+}

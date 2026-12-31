@@ -1,7 +1,16 @@
 Package {
     name: "blooddocument"
-    version: "0.3.0"
+    version: "0.4.0"
+    src: "."
     entry: "blooddocument.main"
-    toolchain: "0.0.26"
-    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "pdf", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }, Dep { name: "mcp", source: .Blood }]
+    toolchain: "0.0.28"
+    caps: [.Stdio, .Fs, .Env, .Clock, .Net, .Random, .Scheduler, .Process, .Tty]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }

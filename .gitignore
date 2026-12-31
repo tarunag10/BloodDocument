@@ -11,3 +11,10 @@
 
 advanced-actual.json
 __pycache__/
+
+# generated corpora, indexes and benchmark scratch
+bench/corpus/
+bench/*.idx
+bench/*.bdidx
+bench/queries.txt
+data/

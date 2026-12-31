@@ -1,0 +1,701 @@
+namespace blooddocument
+
+/// BM25 parameters and title boost, frozen so scoring is deterministic across runs.
+pub const K1: f64 = 1.2
+pub const B: f64 = 0.75
+pub const TITLE_BOOST: f64 = 2.0
+pub const MIN_TOKEN: u64 = 2
+pub const FIELD_TITLE: u8 = 0
+pub const FIELD_BODY: u8 = 1
+
+pub struct Token {
+    pub text: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Lowercase ASCII letter/digit runs (bytes >= 128 stay inside a token so UTF-8 words are not
+/// split), min length `MIN_TOKEN`, with byte offsets into `text` for highlighting.
+pub fn tokenize(text: str) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity<Token>(text.len() / 6 + 1)
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = std.text.byte(text, i)
+        if is_token_byte(b) {
+            let start: u64 = i
+            i += 1
+            while i < n && is_token_byte(std.text.byte(text, i)) { i += 1 }
+            if i - start >= MIN_TOKEN {
+                let bytes: Vec<u8> = Vec.with_capacity<u8>(i - start)
+                let j: u64 = start
+                while j < i {
+                    let c: u8 = std.text.byte(text, j)
+                    if c >= 65u8 && c <= 90u8 {
+                        bytes.push(c + 32u8)
+                    } else {
+                        bytes.push(c)
+                    }
+                    j += 1
+                }
+                out.push(Token { text: std.text.from_utf8_lossy(bytes.view_of()), start, end: i })
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn is_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+}
+
+test "tokenizer lowercases, counts offsets, drops one-char runs" {
+    let toks: Vec<Token> = tokenize("The Cat sat on a MAT! cafe\u{301}")
+    assert toks.len() == 6
+    assert toks[0].text == "the"
+    assert toks[1].text == "cat"
+    assert toks[4].text == "mat"
+    assert toks[5].text == "cafe\u{301}"
+    assert toks[1].start == 4u64
+    assert toks[1].end == 7u64
+}
+
+test "tokenizer tolerates punctuation and empty input" {
+    let toks: Vec<Token> = tokenize("")
+    assert toks.len() == 0
+    let t2: Vec<Token> = tokenize("--- !!! ?? ...")
+    assert t2.len() == 0
+    let t3: Vec<Token> = tokenize("alpha_beta alpha-beta")
+    assert t3.len() == 4
+    assert t3[0].text == "alpha"
+    assert t3[1].text == "beta"
+}
+
+/// One positional posting: which document, which field (0 title, 1 body), which token position.
+@derive(Eq, Show, Copy)
+pub struct Posting {
+    pub doc: u32,
+    pub field: u8,
+    pub pos: u16,
+}
+
+pub struct Term {
+    pub text: str,
+    pub postings: Vec<Posting>,
+}
+
+pub struct Doc {
+    pub id: u32,
+    pub title: str,
+    pub body: str,
+    pub source: str,
+    pub title_len: u32,
+    pub body_len: u32,
+    pub alive: bool,
+}
+
+/// Inverted index with positions. Terms are kept in one sorted Vec (binary search, no hashing),
+/// documents are append-only with a live flag, and BM25 averages are maintained incrementally.
+pub struct Index {
+    pub terms: Vec<Term>,
+    pub docs: Vec<Doc>,
+    pub alive_docs: u64,
+    pub total_title: u64,
+    pub total_body: u64,
+}
+
+pub fn Index.new() -> Index {
+    Index {
+        terms: Vec.with_capacity<Term>(256),
+        docs: Vec.with_capacity<Doc>(64),
+        alive_docs: 0,
+        total_title: 0,
+        total_body: 0,
+    }
+}
+
+pub fn Index.doc_count(ix: Index) -> u64 {
+    ix.alive_docs
+}
+
+pub fn Index.total_docs(ix: Index) -> u64 {
+    ix.docs.len()
+}
+
+/// Binary search over `terms` for `text`: index of the first term >= text.
+pub fn term_lower_bound(terms: [Term], text: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = terms.len()
+    loop {
+        if lo >= hi { break }
+        let mid: u64 = lo + (hi - lo) / 2
+        let t: str = terms[mid].text
+        if std.text.cmp(t, text) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Index.term_index(ix: Index, text: str) -> Option<u64> {
+    let at: u64 = term_lower_bound(ix.terms.view_of(), text)
+    if at < ix.terms.len() && std.text.cmp(ix.terms[at].text, text) == .Equal {
+        return .Some(at)
+    }
+    .None
+}
+
+/// Finds `text` or inserts an empty posting list for it, returning the term slot.
+pub fn Index.ensure_term(mut ix: Index, text: str) -> u64 {
+    let at: u64 = term_lower_bound(ix.terms.view_of(), text)
+    if at < ix.terms.len() && std.text.cmp(ix.terms[at].text, text) == .Equal {
+        return at
+    }
+    let _ = try {
+        ix.terms.insert(at, Term { text: text.clone(), postings: Vec.with_capacity<Posting>(4) })?
+    } catch {
+        std.NotFound { .. } => ()
+    }
+    at
+}
+
+/// Tokenizes `text` and appends positional postings for one field of one document.
+pub fn Index.post_field(mut ix: Index, doc: u32, field: u8, text: str) -> u32 {
+    let toks: Vec<Token> = tokenize(text)
+    let n: u64 = toks.len()
+    for i in 0..n {
+        let slot: u64 = ix.ensure_term(toks[i].text)
+        let pos: u16 = if i > 65535u64 { 65535u16 } else { i.to_u16() }
+        if slot < ix.terms.len() {
+            ix.terms[slot].postings.push(Posting { doc, field, pos })
+        }
+    }
+    n.to_u32()
+}
+
+/// Adds a document. Returns its id. Placeholder docs are never reused; deletions only flip `alive`.
+pub fn Index.add_doc(mut ix: Index, title: str, body: str, source: str) -> u32 {
+    let id: u32 = ix.docs.len().to_u32()
+    let t_toks: u64 = tokenize(title).len()
+    let b_toks: u64 = tokenize(body).len()
+    ix.docs.push(Doc {
+        id,
+        title: title.clone(),
+        body: body.clone(),
+        source: source.clone(),
+        title_len: t_toks.to_u32(),
+        body_len: b_toks.to_u32(),
+        alive: true,
+    })
+    ix.alive_docs += 1
+    ix.total_title += t_toks
+    ix.total_body += b_toks
+    let _ = ix.post_field(id, FIELD_TITLE, title)
+    let _ = ix.post_field(id, FIELD_BODY, body)
+    id
+}
+
+/// Drops all postings belonging to `doc` across the whole vocabulary.
+pub fn Index.drop_postings(mut ix: Index, doc: u32) {
+    for ti in 0..ix.terms.len() {
+        let old: Vec<Posting> = ix.terms[ti].postings
+        let keep: Vec<Posting> = Vec.with_capacity<Posting>(old.len())
+        for p in old {
+            if p.doc != doc { keep.push(p) }
+        }
+        ix.terms[ti].postings = keep
+    }
+}
+
+/// Marks a document deleted (idempotent). Returns false when the id is unknown or already dead.
+pub fn Index.remove_doc(mut ix: Index, doc: u32) -> bool {
+    let id: u64 = doc.to_u64()
+    if id >= ix.docs.len() { return false }
+    if !ix.docs[id].alive { return false }
+    ix.docs[id].alive = false
+    ix.alive_docs -= 1
+    ix.total_title -= ix.docs[id].title_len.to_u64()
+    ix.total_body -= ix.docs[id].body_len.to_u64()
+    ix.drop_postings(doc)
+    true
+}
+
+/// Replaces the content of a live document in place, keeping its id.
+pub fn Index.replace_doc(mut ix: Index, doc: u32, title: str, body: str, source: str) -> bool {
+    let idx: u64 = doc.to_u64()
+    if idx >= ix.docs.len() { return false }
+    if !ix.docs[idx].alive { return false }
+    ix.total_title -= ix.docs[idx].title_len.to_u64()
+    ix.total_body -= ix.docs[idx].body_len.to_u64()
+    ix.drop_postings(doc)
+    let t_toks: u64 = tokenize(title).len()
+    let b_toks: u64 = tokenize(body).len()
+    ix.total_title += t_toks
+    ix.total_body += b_toks
+    let d: Doc = ix.docs[idx].clone()
+    ix.docs[idx] = Doc {
+        id: doc,
+        title: title.clone(),
+        body: body.clone(),
+        source: source.clone(),
+        title_len: t_toks.to_u32(),
+        body_len: b_toks.to_u32(),
+        alive: true,
+    }
+    let _unused: str = d.source
+    let _ = ix.post_field(doc, FIELD_TITLE, title)
+    let _ = ix.post_field(doc, FIELD_BODY, body)
+    true
+}
+
+/// Adds `source` when new, else replaces the live document with the same non-empty source.
+pub fn Index.upsert(mut ix: Index, title: str, body: str, source: str) -> u32 {
+    if source.len() > 0 {
+        for i in 0..ix.docs.len() {
+            if ix.docs[i].alive && ix.docs[i].source == source {
+                let _ = ix.replace_doc(i.to_u32(), title, body, source)
+                return i.to_u32()
+            }
+        }
+    }
+    ix.add_doc(title, body, source)
+}
+
+test "add, term dictionary and postings" {
+    let ix: Index = Index.new()
+    let d0: u32 = ix.add_doc("Blood search", "inverted index with positions", "a")
+    let _d1: u32 = ix.add_doc("Other", "the index is inverted", "b")
+    assert ix.doc_count() == 2
+    assert ix.term_index("inverted") is .Some(_)
+    assert ix.term_index("missing") == .None
+    let at: u64 = ix.term_index("inverted") ?? 0u64
+    assert ix.terms[at].postings.len() == 2
+    assert ix.terms[at].postings[0].doc == d0
+    assert ix.terms[at].postings[0].field == FIELD_BODY
+    assert ix.terms[at].postings[0].pos == 0u16
+    assert ix.terms[at].postings[1].pos == 3u16
+}
+
+test "remove and replace keep counts and postings consistent" {
+    let ix: Index = Index.new()
+    let d0: u32 = ix.add_doc("t", "alpha beta gamma", "a")
+    let d1: u32 = ix.add_doc("t2", "beta delta", "b")
+    assert ix.remove_doc(d0) == true
+    assert ix.remove_doc(d0) == false
+    assert ix.doc_count() == 1
+    assert ix.term_index("alpha") is .Some(_)
+    let a: u64 = ix.term_index("alpha") ?? 0u64
+    assert ix.terms[a].postings.len() == 0
+    assert ix.replace_doc(d1, "new title", "epsilon zeta", "b") == true
+    assert ix.doc_count() == 1
+    assert ix.term_index("epsilon") is .Some(_)
+    let dl: u64 = ix.term_index("delta") ?? 0u64
+    assert ix.terms[dl].postings.len() == 0
+    assert ix.docs[1].body == "epsilon zeta"
+}
+
+pub struct Clause {
+    pub text: str,
+    pub phrase: bool,
+    pub prefix: bool,
+}
+
+pub struct Group {
+    pub clauses: Vec<Clause>,
+}
+
+pub struct Query {
+    pub groups: Vec<Group>,
+    pub terms: Vec<Clause>,
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Byte range of `text` as a str (boundaries must be UTF-8 char edges).
+pub fn slice_str(text: str, start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    let i: u64 = start
+    while i < end && i < text.len() {
+        bytes.push(std.text.byte(text, i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Lowercase tokens of `text` joined by single spaces; empty when there are no tokens.
+pub fn normalize_tokens(text: str) -> str {
+    let toks: Vec<Token> = tokenize(text)
+    if toks.len() == 0 { return "" }
+    let b: std.text.Builder = std.text.Builder.with_capacity(text.len() + 1)
+    for i in 0..toks.len() {
+        if i > 0 { b.push_str(" ") }
+        b.push_str(toks[i].text)
+    }
+    b.finish()
+}
+
+/// Query grammar: whitespace-separated clauses are AND-ed; `OR` joins clauses inside one group
+/// (lower precedence: every AND group must match, at least one clause of an OR group must match).
+/// `"a b"` is a phrase, `pre*` is a prefix term.
+pub fn parse_query(q: str) -> Query {
+    let groups: Vec<Group> = Vec.with_capacity<Group>(4)
+    let cur: Vec<Clause> = Vec.with_capacity<Clause>(2)
+    let terms: Vec<Clause> = Vec.with_capacity<Clause>(4)
+    let n: u64 = q.len()
+    let i: u64 = 0
+    let join_or: bool = false
+    while i < n {
+        while i < n && is_space_byte(std.text.byte(q, i)) { i += 1 }
+        if i >= n { break }
+        let b: u8 = std.text.byte(q, i)
+        if b == 34u8 {
+            i += 1
+            let s: u64 = i
+            while i < n && std.text.byte(q, i) != 34u8 { i += 1 }
+            let e: u64 = i
+            if i < n { i += 1 }
+            let norm: str = normalize_tokens(slice_str(q, s, e))
+            if norm.len() > 0 {
+                let cl: Clause = Clause { text: norm, phrase: true, prefix: false }
+                cur.push(cl.clone())
+                terms.push(cl)
+                join_or = false
+            }
+            continue
+        }
+        let s: u64 = i
+        while i < n && !is_space_byte(std.text.byte(q, i)) { i += 1 }
+        let raw: str = slice_str(q, s, i)
+        let lower: str = normalize_tokens(raw)
+        if lower.len() == 0 { continue }
+        if lower == "or" && cur.len() > 0 {
+            join_or = true
+            continue
+        }
+        if cur.len() > 0 && !join_or {
+            groups.push(Group { clauses: cur.clone() })
+            cur.clear()
+        }
+        let prefix: bool = raw.ends_with("*")
+        let body: str = if prefix { normalize_tokens(slice_str(q, s, i - 1)) } else { lower }
+        if body.len() == 0 { continue }
+        let is_phrase: bool = body.len() > 0 && has_space(body)
+        let cl: Clause = Clause { text: body, phrase: is_phrase, prefix }
+        cur.push(cl.clone())
+        terms.push(cl)
+        join_or = false
+    }
+    if cur.len() > 0 { groups.push(Group { clauses: cur }) }
+    Query { groups, terms }
+}
+
+priv fn has_space(s: str) -> bool {
+    for i in 0..s.len() {
+        if std.text.byte(s, i) == 32u8 { return true }
+    }
+    false
+}
+
+pub fn clause_count(q: Query) -> u64 {
+    let n: u64 = 0
+    for g in q.groups { n += g.clauses.len() }
+    n
+}
+
+test "query parser: AND, OR, phrase, prefix" {
+    let q: Query = parse_query("inverted  index")
+    assert q.groups.len() == 2
+    assert q.terms.len() == 2
+    let q2: Query = parse_query("alpha OR beta OR gamma")
+    assert q2.groups.len() == 1
+    assert q2.groups[0].clauses.len() == 3
+    let q3: Query = parse_query("\"quick brown\" fox*")
+    assert q3.groups.len() == 2
+    assert q3.groups[0].clauses[0].phrase == true
+    assert q3.groups[0].clauses[0].text == "quick brown"
+    assert q3.groups[1].clauses[0].prefix == true
+    assert q3.groups[1].clauses[0].text == "fox"
+    let q4: Query = parse_query("   ")
+    assert q4.groups.len() == 0
+}
+
+pub struct Scored {
+    pub doc: u32,
+    pub score: f64,
+}
+
+pub struct Hit {
+    pub doc: u32,
+    pub score: f64,
+    pub title: str,
+    pub source: str,
+    pub snippet: str,
+}
+
+pub fn Index.avg_title(ix: Index) -> f64 {
+    if ix.alive_docs == 0 || ix.total_title == 0 { return 1.0 }
+    ix.total_title.to_f64() / ix.alive_docs.to_f64()
+}
+
+pub fn Index.avg_body(ix: Index) -> f64 {
+    if ix.alive_docs == 0 || ix.total_body == 0 { return 1.0 }
+    ix.total_body.to_f64() / ix.alive_docs.to_f64()
+}
+
+/// BM25 idf for a term appearing in `df` live documents.
+pub fn idf_for(ix: Index, df: u64) -> f64 {
+    let n: f64 = ix.alive_docs.to_f64()
+    let d: f64 = df.to_f64()
+    (1.0 + (n - d + 0.5) / (d + 0.5)).ln()
+}
+
+/// BM25 saturated term frequency.
+pub fn bm25_tf(tf: u64, dl: u64, avg: f64) -> f64 {
+    if tf == 0 || dl == 0 { return 0.0 }
+    let f: f64 = tf.to_f64()
+    let norm: f64 = K1 * (1.0 - B + B * (dl.to_f64() / avg))
+    f * (K1 + 1.0) / (f + norm)
+}
+
+/// Distinct live documents in a postings list. Postings for one document are contiguous because
+/// `post_field` appends title then body runs and `drop_postings` re-appends in order.
+pub fn term_df(t: Term) -> u64 {
+    let df: u64 = 0
+    let last: u32 = 4294967295u32
+    for p in t.postings {
+        if p.doc != last {
+            df += 1
+            last = p.doc
+        }
+    }
+    df
+}
+
+priv fn accum_term(ix: Index, term: str, prefix: bool, mut out: Vec<f64>, mut hit: Vec<bool>) {
+    let nd: u64 = ix.docs.len()
+    if nd == 0 || term.len() == 0 { return }
+    let at: u64 = term_lower_bound(ix.terms.view_of(), term)
+    if at >= ix.terms.len() { return }
+    let avg_t: f64 = ix.avg_title()
+    let avg_b: f64 = ix.avg_body()
+    let i: u64 = at
+    while i < ix.terms.len() {
+        let t: Term = ix.terms[i]
+        if !prefix && std.text.cmp(t.text, term) != .Equal { break }
+        if prefix && !t.text.starts_with(term) { break }
+        let df: u64 = term_df(t)
+        if df > 0 {
+            let idf: f64 = idf_for(ix, df)
+            let tf_t: Vec<u32> = Vec.filled<u32>(nd, 0u32)
+            let tf_b: Vec<u32> = Vec.filled<u32>(nd, 0u32)
+            for p in t.postings {
+                let d: u64 = p.doc.to_u64()
+                if d >= nd { continue }
+                if p.field == FIELD_TITLE { tf_t[d] += 1 } else { tf_b[d] += 1 }
+            }
+            for d in 0..nd {
+                if tf_t[d] > 0 || tf_b[d] > 0 {
+                    let doc: Doc = ix.docs[d]
+                    let s: f64 = idf * (
+                        TITLE_BOOST * bm25_tf(tf_t[d].to_u64(), doc.title_len.to_u64(), avg_t)
+                        + bm25_tf(tf_b[d].to_u64(), doc.body_len.to_u64(), avg_b)
+                    )
+                    out[d] += s
+                    hit[d] = true
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn positions_for(ix: Index, doc: u32, field: u8, term: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(4)
+    match ix.term_index(term) {
+        .Some(ti) => {
+            for p in ix.terms[ti].postings {
+                if p.doc == doc && p.field == field { out.push(p.pos) }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+priv fn has_pos(xs: Vec<u16>, v: u16) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+/// Number of occurrences of `terms` as consecutive token positions in one field of one document.
+priv fn count_phrase(ix: Index, doc: u32, field: u8, terms: Vec<str>) -> u64 {
+    let first: Vec<u16> = positions_for(ix, doc, field, terms[0])
+    let count: u64 = 0
+    for start in first {
+        let ok: bool = true
+        for k in 1..terms.len() {
+            let ps: Vec<u16> = positions_for(ix, doc, field, terms[k])
+            if !has_pos(ps, start + k.to_u16()) {
+                ok = false
+                break
+            }
+        }
+        if ok { count += 1 }
+    }
+    count
+}
+
+priv fn accum_phrase(ix: Index, text: str, mut out: Vec<f64>, mut hit: Vec<bool>) {
+    let ptoks: Vec<Token> = tokenize(text)
+    if ptoks.len() == 0 { return }
+    let terms: Vec<str> = Vec.with_capacity<str>(ptoks.len())
+    for t in ptoks { terms.push(t.text.clone()) }
+    if terms.len() == 1 {
+        accum_term(ix, terms[0], false, mut out, mut hit)
+        return
+    }
+    let nd: u64 = ix.docs.len()
+    let idf: f64 = 0.0
+    for k in 0..terms.len() {
+        match ix.term_index(terms[k]) {
+            .Some(ti) => {
+                let df: u64 = term_df(ix.terms[ti])
+                if df == 0 { return }
+                idf += idf_for(ix, df)
+            }
+            .None => return
+        }
+    }
+    let seen: Vec<bool> = Vec.filled<bool>(nd, false)
+    let first_i: u64 = ix.term_index(terms[0]) ?? 0u64
+    let cands: Vec<u32> = Vec.with_capacity<u32>(16)
+    for p in ix.terms[first_i].postings {
+        let d: u64 = p.doc.to_u64()
+        if !seen[d] {
+            seen[d] = true
+            cands.push(p.doc)
+        }
+    }
+    let avg_t: f64 = ix.avg_title()
+    let avg_b: f64 = ix.avg_body()
+    for d in cands {
+        let doc: Doc = ix.docs[d.to_u64()]
+        let pt: u64 = count_phrase(ix, d, FIELD_TITLE, terms.clone())
+        let pb: u64 = count_phrase(ix, d, FIELD_BODY, terms.clone())
+        if pt > 0 || pb > 0 {
+            let s: f64 = idf * (
+                TITLE_BOOST * bm25_tf(pt, doc.title_len.to_u64(), avg_t)
+                + bm25_tf(pb, doc.body_len.to_u64(), avg_b)
+            )
+            out[d.to_u64()] += s
+            hit[d.to_u64()] = true
+        }
+    }
+}
+
+priv fn better(a: Scored, b: Scored) -> bool {
+    if a.score > b.score { return true }
+    if a.score < b.score { return false }
+    a.doc < b.doc
+}
+
+priv fn insert_top(mut top: Vec<Scored>, cand: Scored, k: u64) {
+    if k == 0 { return }
+    if top.len() >= k {
+        let last: Scored = top[top.len() - 1]
+        if !better(cand, last) { return }
+        top.truncate(k - 1)
+    }
+    let at: u64 = top.len()
+    let i: u64 = 0
+    let placed: bool = false
+    while i < top.len() {
+        let cur: Scored = top[i]
+        if better(cand, cur) {
+            let _ = try { top.insert(i, cand.clone())? } catch { std.NotFound { .. } => () }
+            placed = true
+            break
+        }
+        i += 1
+    }
+    if !placed {
+        let _ = at
+        top.push(cand.clone())
+    }
+}
+
+/// Ranks the top `k` live documents for `q`. Ties break by ascending doc id.
+pub fn Index.rank(ix: Index, q: str, k: u64) -> Vec<Scored> {
+    let query: Query = parse_query(q)
+    let top: Vec<Scored> = Vec.with_capacity<Scored>(k)
+    let nd: u64 = ix.docs.len()
+    if query.groups.len() == 0 || nd == 0 || k == 0 { return top }
+    let pass: Vec<bool> = Vec.filled<bool>(nd, false)
+    for d in 0..nd { pass[d] = ix.docs[d].alive }
+    let score: Vec<f64> = Vec.filled<f64>(nd, 0.0)
+    for gi in 0..query.groups.len() {
+        let group: Group = query.groups[gi]
+        let gacc: Vec<f64> = Vec.filled<f64>(nd, 0.0)
+        let ghit: Vec<bool> = Vec.filled<bool>(nd, false)
+        for ci in 0..group.clauses.len() {
+            let cl: Clause = group.clauses[ci]
+            if cl.phrase {
+                accum_phrase(ix, cl.text, mut gacc, mut ghit)
+            } else {
+                accum_term(ix, cl.text, cl.prefix, mut gacc, mut ghit)
+            }
+        }
+        for d in 0..nd {
+            if pass[d] {
+                if ghit[d] { score[d] += gacc[d] } else { pass[d] = false }
+            }
+        }
+    }
+    for d in 0..nd {
+        if pass[d] && score[d] > 0.0 {
+            insert_top(mut top, Scored { doc: d.to_u32(), score: score[d] }, k)
+        }
+    }
+    top
+}
+
+/// Full search: ranked hits with title, source and a highlighted body snippet.
+pub fn Index.search(ix: Index, q: str, k: u64) -> Vec<Hit> {
+    let query: Query = parse_query(q)
+    let ranked: Vec<Scored> = ix.rank(q, k)
+    let out: Vec<Hit> = Vec.with_capacity<Hit>(ranked.len())
+    for s in ranked {
+        let doc: Doc = ix.docs[s.doc.to_u64()]
+        let snippet: str = make_snippet(doc.body, query.terms, 180)
+        out.push(Hit {
+            doc: s.doc,
+            score: s.score,
+            title: doc.title.clone(),
+            source: doc.source.clone(),
+            snippet,
+        })
+    }
+    out
+}
+
+test "bm25 ranking puts the relevant document first" {
+    let ix: Index = Index.new()
+    let _d0: u32 = ix.add_doc("Cooking", "fresh pasta with tomato sauce and basil", "cook.md")
+    let d1: u32 = ix.add_doc("Databases", "bm25 ranks documents by term frequency and inverse document frequency", "db.md")
+    let _d2: u32 = ix.add_doc("Gardening", "plant tomatoes in spring and water daily", "garden.md")
+    let _d3: u32 = ix.add_doc("Travel", "trains across the mountains in winter", "travel.md")
+    let _d4: u32 = ix.add_doc("Music", "jazz trumpet and piano recordings", "music.md")
+    let hits: Vec<Scored> = ix.rank("bm25 term frequency", 3)
+    assert hits.len() == 1
+    assert hits[0].doc == d1
+    assert hits[0].score > 0.0
+    let none: Vec<Scored> = ix.rank("zebra", 3)
+    assert none.len() == 0
+    let empty: Vec<Scored> = ix.rank("", 3)
+    assert empty.len() == 0
+}
