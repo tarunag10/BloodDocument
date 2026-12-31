@@ -1,0 +1,274 @@
+{
+  "host": {
+    "platform": "Linux-6.8.0-163-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD EPYC Processor (with IBPB)",
+    "cores": 8,
+    "mem_gb": 23.5,
+    "python": "3.14.9",
+    "pypdf": "7.4.2",
+    "rank_bm25": "0.2.2",
+    "blood": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+    "timestamp_utc": "2026-12-31T05:22:17+00:00"
+  },
+  "corpus": {
+    "docs": 300,
+    "bytes": 580647,
+    "pages_per_doc": 3,
+    "generator": "bench/gen_corpus.py (pypdf synthetic 3-page PDFs)"
+  },
+  "methodology": {
+    "runs": 3,
+    "reps_per_query": 5,
+    "k": 10,
+    "queries": "Same 20 plain-term queries; each query repeated `reps` times, per-query mean ns; p50/p95 over queries; medians over 3 runs.",
+    "extraction": "Blood: `blooddocument bench-extract <dir>`; pypdf: PdfReader(BytesIO(bytes)).pages[].extract_text(); both time file read + parse of all 300 PDFs.",
+    "index_build": "Blood: `blooddocument bench --corpus` times PDF extraction + indexing; rank_bm25 build is timed over already-extracted pypdf text (tokens only), so build numbers are not equivalent."
+  },
+  "extraction": {
+    "blood": {
+      "total_ns_median": 55207633,
+      "docs_per_s_median": 5434.031196374603,
+      "mb_per_s_median": 10.030282058974342,
+      "files": 300,
+      "bytes": 580647,
+      "pages": 900,
+      "chars": 379760,
+      "runs": [
+        {
+          "total_ns": 69953116,
+          "docs_per_s": 4288.58665852712,
+          "mb_per_s": 7.915989486420303,
+          "files": 300,
+          "pages": 900,
+          "chars": 379760
+        },
+        {
+          "total_ns": 49060214,
+          "docs_per_s": 6114.934598532326,
+          "mb_per_s": 11.28711201297124,
+          "files": 300,
+          "pages": 900,
+          "chars": 379760
+        },
+        {
+          "total_ns": 55207633,
+          "docs_per_s": 5434.031196374603,
+          "mb_per_s": 10.030282058974342,
+          "files": 300,
+          "pages": 900,
+          "chars": 379760
+        }
+      ]
+    },
+    "pypdf": {
+      "total_ns_median": 1587792567,
+      "docs_per_s_median": 188.94155712469714,
+      "mb_per_s_median": 0.3487534469597626,
+      "files": 300,
+      "bytes": 580647,
+      "pages": 900,
+      "chars": 379760,
+      "runs": [
+        {
+          "total_ns": 1587792567,
+          "docs_per_s": 188.94155712469714,
+          "mb_per_s": 0.3487534469597626,
+          "files": 300,
+          "pages": 900,
+          "chars": 379760
+        },
+        {
+          "total_ns": 1543607027,
+          "docs_per_s": 194.34998335233675,
+          "mb_per_s": 0.35873646667348313,
+          "files": 300,
+          "pages": 900,
+          "chars": 379760
+        },
+        {
+          "total_ns": 1628019528,
+          "docs_per_s": 184.2729739050157,
+          "mb_per_s": 0.3401360495218457,
+          "files": 300,
+          "pages": 900,
+          "chars": 379760
+        }
+      ]
+    },
+    "char_check": {
+      "files": 300,
+      "exact_char_matches": 300,
+      "blood_chars": 379760,
+      "pypdf_chars": 379760,
+      "max_abs_diff": 0,
+      "sample_diffs": []
+    }
+  },
+  "bm25": {
+    "blood": {
+      "p50_ns_median": 5372,
+      "p95_ns_median": 13574,
+      "qps_median": 181254.64465026918,
+      "build_ns_median": 73962046,
+      "index_docs_per_s_median": 4056.134412506652,
+      "index_bytes": 859695,
+      "terms": 621,
+      "postings": 62681,
+      "docs": 300,
+      "k": 10,
+      "reps": 5,
+      "top1": [
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0180.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0121.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0182.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0083.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0144.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0065.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0266.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0207.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0008.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0029.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0250.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0051.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0052.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0273.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0134.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0175.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0236.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0277.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0158.pdf",
+        "/home/tarun/work/blood-fleet/work/BloodDocument/bench/corpus/doc_0099.pdf"
+      ],
+      "runs": [
+        {
+          "build_ns": 73962046,
+          "index_docs_per_s": 4056.134412506652,
+          "query_p50_ns": 3680,
+          "query_p95_ns": 13574,
+          "qps": 223964.16573348263,
+          "index_bytes": 859695,
+          "terms": 621,
+          "postings": 62681
+        },
+        {
+          "build_ns": 79442136,
+          "index_docs_per_s": 3776.3335064404614,
+          "query_p50_ns": 5372,
+          "query_p95_ns": 9058,
+          "qps": 181254.64465026918,
+          "index_bytes": 859695,
+          "terms": 621,
+          "postings": 62681
+        },
+        {
+          "build_ns": 68354003,
+          "index_docs_per_s": 4388.916330181863,
+          "query_p50_ns": 5502,
+          "query_p95_ns": 14238,
+          "qps": 158343.09782436583,
+          "index_bytes": 859695,
+          "terms": 621,
+          "postings": 62681
+        }
+      ]
+    },
+    "rank_bm25": {
+      "p50_ns_median": 323013,
+      "p95_ns_median": 373688,
+      "qps_median": 3082.234003205523,
+      "build_ns": 45745573,
+      "token_count": 62081,
+      "top1": [
+        "doc_0180.pdf",
+        "doc_0121.pdf",
+        "doc_0182.pdf",
+        "doc_0083.pdf",
+        "doc_0144.pdf",
+        "doc_0065.pdf",
+        "doc_0266.pdf",
+        "doc_0207.pdf",
+        "doc_0008.pdf",
+        "doc_0029.pdf",
+        "doc_0250.pdf",
+        "doc_0051.pdf",
+        "doc_0052.pdf",
+        "doc_0273.pdf",
+        "doc_0134.pdf",
+        "doc_0175.pdf",
+        "doc_0236.pdf",
+        "doc_0277.pdf",
+        "doc_0158.pdf",
+        "doc_0099.pdf"
+      ],
+      "runs": [
+        {
+          "p50_ns": 323013,
+          "p95_ns": 373688,
+          "qps": 3034.1182040872304,
+          "total_ns": 6591701
+        },
+        {
+          "p50_ns": 329229,
+          "p95_ns": 368614,
+          "qps": 3082.234003205523,
+          "total_ns": 6488800
+        },
+        {
+          "p50_ns": 317852,
+          "p95_ns": 432843,
+          "qps": 3100.3075039997843,
+          "total_ns": 6450973
+        }
+      ]
+    },
+    "top1_check": {
+      "queries": 20,
+      "matches": 20,
+      "blood_top1": [
+        "doc_0180.pdf",
+        "doc_0121.pdf",
+        "doc_0182.pdf",
+        "doc_0083.pdf",
+        "doc_0144.pdf",
+        "doc_0065.pdf",
+        "doc_0266.pdf",
+        "doc_0207.pdf",
+        "doc_0008.pdf",
+        "doc_0029.pdf",
+        "doc_0250.pdf",
+        "doc_0051.pdf",
+        "doc_0052.pdf",
+        "doc_0273.pdf",
+        "doc_0134.pdf",
+        "doc_0175.pdf",
+        "doc_0236.pdf",
+        "doc_0277.pdf",
+        "doc_0158.pdf",
+        "doc_0099.pdf"
+      ],
+      "rank_bm25_top1": [
+        "doc_0180.pdf",
+        "doc_0121.pdf",
+        "doc_0182.pdf",
+        "doc_0083.pdf",
+        "doc_0144.pdf",
+        "doc_0065.pdf",
+        "doc_0266.pdf",
+        "doc_0207.pdf",
+        "doc_0008.pdf",
+        "doc_0029.pdf",
+        "doc_0250.pdf",
+        "doc_0051.pdf",
+        "doc_0052.pdf",
+        "doc_0273.pdf",
+        "doc_0134.pdf",
+        "doc_0175.pdf",
+        "doc_0236.pdf",
+        "doc_0277.pdf",
+        "doc_0158.pdf",
+        "doc_0099.pdf"
+      ]
+    }
+  }
+}
