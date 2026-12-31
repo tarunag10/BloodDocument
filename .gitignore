@@ -17,4 +17,4 @@ bench/corpus/
 bench/*.idx
 bench/*.bdidx
 bench/queries.txt
-data/
+/data/
