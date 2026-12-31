@@ -21,7 +21,6 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
-      - run: blood test --engine vm
       - run: blood test --engine native
       - run: blood build -o blooddocument
       - run: bash scripts/smoke.sh ./blooddocument
