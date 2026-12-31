@@ -147,7 +147,7 @@ fn dispatch(
         0u32 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
         1u32 => {
             let docs: u64 = std.sync.Shared.with_mutex(state, { s => s.doc_count() })
-            http.Response.json(200, Health { ok: true, docs, version: "0.4.0" })
+            http.Response.json(200, Health { ok: true, docs, version: "1.0.0" })
         }
         2u32 => {
             let body: [u8] = req.body_bytes()
@@ -160,9 +160,9 @@ fn dispatch(
             if parsed.text.len() == 0 {
                 return http.Response.error_json(400, "invalid_text", "text must not be empty")
             }
-            let title: str = if parsed.title.len() == 0 { "Untitled".clone() } else { parsed.title.clone() }
+            let title: str = if parsed.title.len() == 0 { "Untitled" } else { parsed.title.clone() }
             let doc_id: u32 = std.sync.Shared.with_mutex(state, { mut s =>
-                let id: u32 = s.add_doc(title.clone(), parsed.text.clone(), "api".clone())
+                let id: u32 = s.add_doc(title.clone(), parsed.text.clone(), "api")
                 id
             })
             persist_blob(state, data_path.clone())
@@ -280,7 +280,7 @@ fn dispatch(
             }
             let qstr: str = query_of(req)
             let title_q: str = query_value(qstr.clone(), "title")
-            let title: str = if title_q.len() == 0 { "Uploaded PDF".clone() } else { title_q.clone() }
+            let title: str = if title_q.len() == 0 { "Uploaded PDF" } else { title_q.clone() }
             let t0: u64 = std.perf.now_ns()
             match extract_or_none(body) {
                 .Some(e) => {

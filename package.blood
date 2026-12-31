@@ -1,6 +1,6 @@
 Package {
     name: "blooddocument"
-    version: "0.4.0"
+    version: "1.0.0"
     src: "."
     entry: "blooddocument.main"
     toolchain: "0.0.28"

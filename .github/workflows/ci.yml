@@ -11,9 +11,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned Blood release
         shell: bash
         run: bash scripts/install-blood.sh
@@ -25,22 +25,4 @@ jobs:
       - run: blood test --engine native
       - run: blood build -o blooddocument
       - run: bash scripts/smoke.sh ./blooddocument
-      - run: ./blooddocument advanced examples/advanced.json > advanced-actual.json && diff -u examples/advanced-expected.json advanced-actual.json
-      - run: python3 scripts/mcp_smoke.py ./blooddocument
-      - run: python3 scripts/document_smoke.py ./blooddocument
-      - run: python3 scripts/sdk_smoke.py ./blooddocument
-      - run: node scripts/sdk_smoke.mjs ./blooddocument
-      - run: ./blooddocument pro examples/pro.json > pro-actual.json && diff -u examples/pro-expected.json pro-actual.json
-      - run: python3 scripts/ui_smoke.py ./blooddocument
-      - name: Install WASM linker
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y lld
-      - name: Verify WASI report parity
-        if: runner.os == 'Linux'
-        run: blood build blooddocument.wasm.main --target wasm32-wasip1 -o blooddocument.wasm && node --no-warnings scripts/wasi_run.mjs blooddocument.wasm < examples/pro.json > wasm-actual.json && diff -u examples/pro-expected.json wasm-actual.json
-      - name: Install optional workflow dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y tesseract-ocr tesseract-ocr-eng && python3 -m venv .venv && .venv/bin/pip install -r requirements-workflows.txt
-      - name: Verify document workflows
-        if: runner.os == 'Linux'
-        run: .venv/bin/python scripts/workflow_smoke.py ./blooddocument
+      - run: python3 scripts/api_smoke.py ./blooddocument

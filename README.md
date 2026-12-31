@@ -62,7 +62,7 @@ blood build          # ok: built blooddocument.main -> blooddocument
 | Method | Path | Body / query | Success |
 |---|---|---|---|
 | GET | `/` | — | `200` HTML search UI |
-| GET | `/api/health` | — | `200 {"ok":true,"docs":n,"version":"0.4.0"}` |
+| GET | `/api/health` | — | `200 {"ok":true,"docs":n,"version":"1.0.0"}` |
 | GET | `/api/stats` | — | `200 {"docs":live,"total_docs":all,"terms":n,"postings":n,"index_bytes":n}` |
 | POST | `/api/index` | JSON `{"title":"...","text":"..."}` | `201 {"doc_id":n}` |
 | GET | `/api/search` | `?q=...&k=10` (k clamped 1–50) | `200 {"hits":[{"doc_id":n,"title":"...","score":x,"snippet_html":"...","source":"..."}],"ms":x,"total_docs":n}` |
@@ -79,7 +79,7 @@ Curl transcript from this host (server started with `./blooddocument serve --por
 ```text
 ### GET /api/health
 HTTP 200 application/json
-{"ok":true,"docs":6,"version":"0.4.0"}
+{"ok":true,"docs":6,"version":"1.0.0"}
 
 ### GET /api/stats
 HTTP 200 application/json

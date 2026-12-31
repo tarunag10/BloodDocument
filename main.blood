@@ -397,14 +397,14 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
     }
     if queries.len() == 0 {
-        queries.push("alpha beta".clone())
-        queries.push("search index document".clone())
-        queries.push("\"phrase ranking\"".clone())
-        queries.push("token win*".clone())
-        queries.push("vector OR stream".clone())
+        queries.push("alpha beta")
+        queries.push("search index document")
+        queries.push("\"phrase ranking\"")
+        queries.push("token win*")
+        queries.push("vector OR stream")
     }
     let ix: Index = Index.new()
-    let mode: str = if corpus.len() > 0 { "corpus".clone() } else { "synthetic".clone() }
+    let mode: str = if corpus.len() > 0 { "corpus" } else { "synthetic" }
     let docs: u64 = 0
     let t0: u64 = std.perf.now_ns()
     if corpus.len() > 0 {
@@ -459,7 +459,7 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Host } {
         total_q_ns += per
     }
     let sorted: Vec<u64> = qns.clone()
-    sorted.sort_by_key(|x: u64| -> u64 { x.clone() })
+    sorted.sort_by_key(|x: u64| -> u64 { x })
     let nq: u64 = sorted.len()
     let p50: u64 = if nq > 0 { sorted[nq * 50u64 / 100u64] } else { 0u64 }
     let p95: u64 = if nq > 0 {

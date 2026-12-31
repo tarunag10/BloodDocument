@@ -162,8 +162,8 @@ fn big_text(seed: str, n: u64) -> str {
 
 test "extracts text from a one-page synthetic pdf" {
     let lines: Vec<str> = Vec.new()
-    lines.push("Hello World from BloodDocument".clone())
-    lines.push("second line of text".clone())
+    lines.push("Hello World from BloodDocument")
+    lines.push("second line of text")
     let pages_in: Vec<Vec<str>> = Vec.new()
     pages_in.push(lines)
     let pdf: Vec<u8> = build_pdf(pages_in)
@@ -177,9 +177,9 @@ test "extracts text from a one-page synthetic pdf" {
 
 test "extracts two pages with page numbers" {
     let p1: Vec<str> = Vec.new()
-    p1.push("page one alpha".clone())
+    p1.push("page one alpha")
     let p2: Vec<str> = Vec.new()
-    p2.push("page two beta".clone())
+    p2.push("page two beta")
     let pages_in: Vec<Vec<str>> = Vec.new()
     pages_in.push(p1)
     pages_in.push(p2)
@@ -322,7 +322,7 @@ test "toUnicode CMap maps custom codes" {
 
 test "broken xref falls back to object scan" {
     let lines: Vec<str> = Vec.new()
-    lines.push("fallback works".clone())
+    lines.push("fallback works")
     let pages_in: Vec<Vec<str>> = Vec.new()
     pages_in.push(lines)
     let pdf: Vec<u8> = build_pdf(pages_in)
