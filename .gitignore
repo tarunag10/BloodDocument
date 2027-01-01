@@ -19,3 +19,4 @@ bench/*.bdidx
 bench/queries.txt
 /data/
 .vercel/
+*.pyc
