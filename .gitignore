@@ -18,3 +18,4 @@ bench/*.idx
 bench/*.bdidx
 bench/queries.txt
 /data/
+.vercel/
