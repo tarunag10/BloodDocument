@@ -174,8 +174,8 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE http://127.0.0.1:8113/api/doc
 Corpus: 300 synthetic 3-page PDFs (900 pages, 567 KiB, 379,760 chars) generated with pypdf by `bench/gen_corpus.py`. 20 plain-term queries with `k=10`, each query repeated 5 times; medians over 3 runs. Full data in `bench/results.json`.
 
 ```sh
-~/.hermes/cache/scratch/bench-venv/bin/python bench/gen_corpus.py 300
-~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py
+python3 bench/gen_corpus.py 300
+python3 bench/bench.py
 ```
 
 Measured on this host: AMD EPYC Processor (with IBPB) (8 cores, 23.5 GiB RAM, Linux-6.8.0-163-generic-x86_64-with-glibc2.39); Blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a); pypdf 7.4.2; rank_bm25 0.2.2; Python 3.14.9.

@@ -2,7 +2,7 @@
 """Generate the pypdf fixture PDFs under tests/data/.
 
 Run with the venv that has pypdf 7.4.2:
-    ~/.hermes/cache/scratch/bench-venv/bin/python tests/gen_fixtures.py
+    python3 tests/gen_fixtures.py
 """
 from pathlib import Path
 from pypdf import PdfWriter

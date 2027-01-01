@@ -2,7 +2,7 @@
 """Measure BloodDocument (native Blood binary) against pypdf + rank_bm25 on the same corpus.
 
 Run with the venv that has pypdf and rank_bm25:
-    ~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py
+    python3 bench/bench.py
 
 Writes bench/results.json and prints a markdown table. Medians over 3 runs.
 """

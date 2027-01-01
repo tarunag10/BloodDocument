@@ -2,7 +2,7 @@
 """Generate a deterministic corpus of synthetic 3-page PDFs with pypdf.
 
 Usage:
-    ~/.hermes/cache/scratch/bench-venv/bin/python bench/gen_corpus.py [n_docs]
+    python3 bench/gen_corpus.py [n_docs]
 Writes bench/corpus/doc_0000.pdf ... (gitignored; regenerate on demand).
 """
 from __future__ import annotations
